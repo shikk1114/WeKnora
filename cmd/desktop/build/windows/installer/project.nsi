@@ -104,8 +104,8 @@ Section
         File /r "..\..\..\..\..\web\*"
         SetOutPath $INSTDIR
     !endif
-    !if /FileExists ".env"
-        File ".env"
+    !if /FileExists ".env.lite"
+        File ".env.lite"
     !endif
     ; gojieba Chinese-segmentation dictionaries (runtime dependency, loaded
     ; from ./dict next to the exe; module cache is absent on end-user PCs).

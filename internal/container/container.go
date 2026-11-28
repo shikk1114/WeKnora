@@ -2008,6 +2008,15 @@ func initNeo4jClient() (neo4j.Driver, error) {
 }
 
 func NewDuckDB() (*sql.DB, error) {
+	// Local patch: WEKNORA_DISABLE_DUCKDB=1 skips the duckdb driver entirely and
+	// returns an in-memory sqlite placeholder. Needed on Windows builds where the
+	// duckdb shared library fails to load, and for offline Lite installs that
+	// never touch the analytics engine.
+	if strings.EqualFold(os.Getenv("WEKNORA_DISABLE_DUCKDB"), "true") ||
+		os.Getenv("WEKNORA_DISABLE_DUCKDB") == "1" {
+		logger.Infof(context.Background(), "[DuckDB] Disabled by WEKNORA_DISABLE_DUCKDB, using in-memory sqlite placeholder")
+		return sql.Open("sqlite3", ":memory:")
+	}
 	sqlDB, err := sql.Open("duckdb", ":memory:")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open duckdb: %w", err)
