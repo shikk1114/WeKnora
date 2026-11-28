@@ -390,6 +390,8 @@ class DocParser(Docx2Parser):
             # Windows
             "C:\\Program Files\\LibreOffice\\program\\soffice.exe",
             "C:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe",
+            "D:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe",
+            "D:\\Program Files\\LibreOffice\\program\\soffice.exe",
         ]
         return self._try_find_executable_path(
             executable_name="soffice",

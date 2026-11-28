@@ -90,6 +90,32 @@ Section
 
     !insertmacro wails.files
 
+    ; --- Local patch: runtime resource bundle ------------------------------
+    ; WeKnora desktop is not self-contained: the embedded Gin backend serves
+    ; the SPA from ./web and needs ./config, ./migrations and ./.env next to
+    ; the executable. Paths are relative to cmd/desktop/build/windows/installer.
+    SetOutPath "$INSTDIR\config"
+    File /r "..\..\..\..\..\config\*"
+    SetOutPath "$INSTDIR\migrations"
+    File /r "..\..\..\..\..\migrations\*"
+    SetOutPath $INSTDIR
+    !if /FileExists "..\..\..\..\..\web\index.html"
+        SetOutPath "$INSTDIR\web"
+        File /r "..\..\..\..\..\web\*"
+        SetOutPath $INSTDIR
+    !endif
+    !if /FileExists ".env"
+        File ".env"
+    !endif
+    ; gojieba Chinese-segmentation dictionaries (runtime dependency, loaded
+    ; from ./dict next to the exe; module cache is absent on end-user PCs).
+    !if /FileExists "..\..\bin\dict\jieba.dict.utf8"
+        SetOutPath "$INSTDIR\dict"
+        File /r "..\..\bin\dict\*"
+        SetOutPath $INSTDIR
+    !endif
+    ; -----------------------------------------------------------------------
+
     ; Paths are relative to cmd/desktop/build/windows/installer.
     File "..\..\..\..\..\LICENSE"
     File "..\..\..\..\..\THIRD_PARTY_NOTICES.md"
@@ -97,8 +123,19 @@ Section
     File /r "..\..\..\..\..\licenses\*"
     SetOutPath $INSTDIR
 
-    CreateShortcut "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
+    CreateShortCut "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
     CreateShortCut "$DESKTOP\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
+
+    ; --- Local patch: writable data dir ------------------------------------
+    ; Desktop backend keeps its SQLite DB and uploaded files under ./data
+    ; relative to the executable. Installed under Program Files, standard
+    ; users cannot write there, which made the app silently fail to open on
+    ; fresh machines. Create ./data and grant the built-in Users group
+    ; recursive write access (installer already runs elevated).
+    ; *S-1-5-32-545 is the Users group SID.
+    CreateDirectory "$INSTDIR\data"
+    ExecWait 'icacls "$INSTDIR" /grant *S-1-5-32-545:(OI)(CI)F /T /Q'
+    ; -----------------------------------------------------------------------
 
     !insertmacro wails.associateFiles
     !insertmacro wails.associateCustomProtocols

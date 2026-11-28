@@ -43,6 +43,18 @@ func (r *wikiPageRepository) wikiDialect() string {
 	return r.db.Name()
 }
 
+// sourceRefElementPattern builds the JSON-text LIKE pattern used on SQLite for
+// the bare-element form of source_refs. SQLite stores JSON as TEXT and offers
+// neither the jsonb containment operator (@>) nor ::jsonb / ::text casts, so
+// the source_refs predicate falls back to JSON text matching there.
+func sourceRefElementPattern(sourceKnowledgeID string) (string, error) {
+	elementJSON, err := json.Marshal(sourceKnowledgeID)
+	if err != nil {
+		return "", fmt.Errorf("marshal source ref element: %w", err)
+	}
+	return "%" + escapeLikePattern(string(elementJSON)) + "%", nil
+}
+
 func (r *wikiPageRepository) wikiCategoryRankOrder() string {
 	if r.db != nil && r.db.Dialector != nil && r.db.Dialector.Name() == "sqlite" {
 		return "CASE WHEN COALESCE(json_array_length(category_path), 0) > 0 THEN 0 ELSE 1 END ASC"
@@ -620,13 +632,23 @@ func (r *wikiPageRepository) ListBySourceRef(ctx context.Context, kbID string, s
 	likePattern := "%" + escapeLikePattern(prefixStr) + "%"
 
 	var pages []*types.WikiPage
-	if err := r.db.WithContext(ctx).
-		Where("knowledge_base_id = ? AND (source_refs @> ?::jsonb OR source_refs::text LIKE ?)",
-			kbID,
+	q := r.db.WithContext(ctx).Where("knowledge_base_id = ?", kbID)
+	if r.wikiDialect() == "sqlite" {
+		// SQLite has no jsonb containment operator and no jsonb/text casts.
+		// Match the serialized JSON text instead, covering both the bare-element
+		// form and the legacy prefix form.
+		elementPattern, eErr := sourceRefElementPattern(sourceKnowledgeID)
+		if eErr != nil {
+			return nil, eErr
+		}
+		q = q.Where("(source_refs LIKE ? OR source_refs LIKE ?)", elementPattern, likePattern)
+	} else {
+		q = q.Where("(source_refs @> ?::jsonb OR source_refs::text LIKE ?)",
 			string(needle),
 			likePattern,
-		).
-		Find(&pages).Error; err != nil {
+		)
+	}
+	if err := q.Find(&pages).Error; err != nil {
 		return nil, err
 	}
 	return pages, nil
@@ -657,14 +679,20 @@ func (r *wikiPageRepository) ListSlugsBySourceRef(ctx context.Context, kbID stri
 	likePattern := "%" + escapeLikePattern(prefixStr) + "%"
 
 	var slugs []string
-	if err := r.db.WithContext(ctx).
-		Model(&types.WikiPage{}).
-		Where("knowledge_base_id = ? AND (source_refs @> ?::jsonb OR source_refs::text LIKE ?)",
-			kbID,
+	q := r.db.WithContext(ctx).Model(&types.WikiPage{}).Where("knowledge_base_id = ?", kbID)
+	if r.wikiDialect() == "sqlite" {
+		elementPattern, eErr := sourceRefElementPattern(sourceKnowledgeID)
+		if eErr != nil {
+			return nil, eErr
+		}
+		q = q.Where("(source_refs LIKE ? OR source_refs LIKE ?)", elementPattern, likePattern)
+	} else {
+		q = q.Where("(source_refs @> ?::jsonb OR source_refs::text LIKE ?)",
 			string(needle),
 			likePattern,
-		).
-		Pluck("slug", &slugs).Error; err != nil {
+		)
+	}
+	if err := q.Pluck("slug", &slugs).Error; err != nil {
 		return nil, err
 	}
 	return slugs, nil
@@ -952,6 +980,7 @@ func (r *wikiPageRepository) ListSummariesByKnowledgeIDs(
 	// patterns include user-controlled knowledge ids.
 	clauses := make([]string, 0, len(kids)*2)
 	args := make([]interface{}, 0, len(kids)*2)
+	sqlite := r.wikiDialect() == "sqlite"
 	for _, kid := range kids {
 		if kid == "" {
 			continue
@@ -960,8 +989,17 @@ func (r *wikiPageRepository) ListSummariesByKnowledgeIDs(
 		if err != nil {
 			return nil, fmt.Errorf("marshal kid needle: %w", err)
 		}
-		clauses = append(clauses, "source_refs @> ?::jsonb")
-		args = append(args, string(needle))
+		if sqlite {
+			elementPattern, eErr := sourceRefElementPattern(kid)
+			if eErr != nil {
+				return nil, eErr
+			}
+			clauses = append(clauses, "source_refs LIKE ?")
+			args = append(args, elementPattern)
+		} else {
+			clauses = append(clauses, "source_refs @> ?::jsonb")
+			args = append(args, string(needle))
+		}
 
 		prefix, err := json.Marshal(kid + "|")
 		if err != nil {
@@ -971,7 +1009,11 @@ func (r *wikiPageRepository) ListSummariesByKnowledgeIDs(
 		if len(prefixStr) >= 2 && prefixStr[len(prefixStr)-1] == '"' {
 			prefixStr = prefixStr[:len(prefixStr)-1]
 		}
-		clauses = append(clauses, "source_refs::text LIKE ?")
+		if sqlite {
+			clauses = append(clauses, "source_refs LIKE ?")
+		} else {
+			clauses = append(clauses, "source_refs::text LIKE ?")
+		}
 		args = append(args, "%"+escapeLikePattern(prefixStr)+"%")
 	}
 	if len(clauses) == 0 {
