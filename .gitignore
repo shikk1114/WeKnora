@@ -63,3 +63,18 @@ miniprogram/project.private.config.json
 
 # Locally built BrowserSkill runtime and extension bundles
 /artifacts/browserskill/
+
+# 本地二开：Wine/Windows 构建时 emutls 兼容垫片的目标文件
+cgo_shim/*.o
+
+# 本地运行数据（SQLite 库、上传文件、迁移前快照）—— 不入库
+/data/
+
+# 本机用 pnpm 装依赖时生成（上游使用 package-lock.json）
+/frontend/pnpm-lock.yaml
+
+# wails build 每次重新生成的平台资源
+/cmd/desktop/build/windows/icon.ico
+/cmd/desktop/build/windows/info.json
+/cmd/desktop/build/windows/wails.exe.manifest
+/cmd/desktop/build/windows/installer/wails_tools.nsh
