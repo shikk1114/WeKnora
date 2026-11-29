@@ -29,7 +29,9 @@ conversation:
     max_input_chars: 8192
     repeat_penalty: 1.0
     temperature: 0.3
-    max_completion_tokens: 1024
+    # Reasoning-style chat models spend output budget on hidden reasoning first;
+    # 1024 was exhausted before any visible content was emitted (empty summary).
+    max_completion_tokens: 4096
     no_match_prefix: |-
       <think>
       </think>
