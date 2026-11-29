@@ -28,11 +28,24 @@ $env:CGO_ENABLED  = '1'
 $env:CGO_CFLAGS   = '-Wno-deprecated-declarations'
 Remove-Item Env:CGO_LDFLAGS -ErrorAction SilentlyContinue
 
-Write-Host '[1/3] 编译 emutls 兼容垫片 ...'
+# 桌面版靠内置后端以 ./web 提供 SPA（internal/router/static.go）。web/index.html
+# 缺失时静态中间件不注册，窗口只会显示 {"error":"Unauthorized..."}。
+$WebDir  = Join-Path $Root 'web'
+$DistDir = Join-Path $Root 'frontend\dist'
+if (-not (Test-Path "$WebDir\index.html")) {
+    if (-not (Test-Path "$DistDir\index.html")) {
+        throw "缺少前端产物：请先在 frontend 目录执行 pnpm build（或 npm run build），生成 frontend\dist 后重试"
+    }
+    Write-Host '[0/4] frontend\dist -> web ...'
+    if (Test-Path $WebDir) { Remove-Item $WebDir -Recurse -Force }
+    Copy-Item $DistDir $WebDir -Recurse
+}
+
+Write-Host '[1/4] 编译 emutls 兼容垫片 ...'
 & "$MingwBin\gcc.exe" -c "$Root\cgo_shim\emutls_compat.S" -o "$Root\cgo_shim\emutls_compat.o"
 if ($LASTEXITCODE -ne 0) { throw '垫片编译失败' }
 
-Write-Host '[2/3] wails build ...'
+Write-Host '[3/4] wails build ...'
 $Shim = ($Root -replace '\\', '/') + '/cgo_shim/emutls_compat.o'
 # -nosyncgomod：不让 wails 重写 go.mod / go.sum。
 # -m：跳过编译前的 `go mod tidy`。这两项必须都要，否则 tidy 会删掉 1269 行 go.sum
@@ -48,7 +61,7 @@ try {
     Pop-Location
 }
 
-Write-Host '[3/3] 产物：'
+Write-Host '[4/4] 产物：'
 Get-ChildItem "$Root\cmd\desktop\build\bin" -File |
     Select-Object Name, @{n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } }, LastWriteTime |
     Format-Table -AutoSize
