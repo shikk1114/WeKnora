@@ -215,6 +215,15 @@ func main() {
 	configureDesktopFileStorage(execPath)
 	logger.ConfigureFromEnv()
 
+	// The installer ships a self-contained docreader runtime; start it when
+	// nothing is already listening. Non-fatal: the app still opens, only
+	// document parsing degrades (see logs/docreader.log).
+	if hasConfigRoot {
+		ensureDocreader(configRoot)
+		defer stopDocreader()
+		logger.Infof(context.Background(), "docreader status: %s", docreaderStatus())
+	}
+
 	// Set Gin mode
 	if os.Getenv("GIN_MODE") == "release" {
 		gin.SetMode(gin.ReleaseMode)

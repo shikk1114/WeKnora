@@ -36,16 +36,50 @@ if (-not (Test-Path "$WebDir\index.html")) {
     if (-not (Test-Path "$DistDir\index.html")) {
         throw "缺少前端产物：请先在 frontend 目录执行 pnpm build（或 npm run build），生成 frontend\dist 后重试"
     }
-    Write-Host '[0/4] frontend\dist -> web ...'
+    Write-Host '[0/5] frontend\dist -> web ...'
     if (Test-Path $WebDir) { Remove-Item $WebDir -Recurse -Force }
     Copy-Item $DistDir $WebDir -Recurse
 }
 
-Write-Host '[1/4] 编译 emutls 兼容垫片 ...'
+Write-Host '[1/5] 编译 emutls 兼容垫片 ...'
 & "$MingwBin\gcc.exe" -c "$Root\cgo_shim\emutls_compat.S" -o "$Root\cgo_shim\emutls_compat.o"
 if ($LASTEXITCODE -ne 0) { throw '垫片编译失败' }
 
-Write-Host '[3/4] wails build ...'
+# docreader 是 Python gRPC 服务，安装包必须自带解释器和依赖，否则换机器后
+# 所有文档解析都会失败（DOCREADER_PARSE_FAILED）。这里把 venv 的基座解释器
+# 与 site-packages 合成一个不依赖 pyvenv.cfg 的运行时目录，再与源码合并成
+# dist\docreader-app，由 NSIS 原样铺到 $INSTDIR\docreader。
+$RuntimeDir = Join-Path $Root 'dist\docreader-runtime'
+$AppDir     = Join-Path $Root 'dist\docreader-app'
+$VenvDir    = Join-Path $Root 'docreader\.venv'
+
+Write-Host '[2/5] 组装 docreader 运行时 ...'
+if (-not (Test-Path "$RuntimeDir\python\python.exe")) {
+    if (-not (Test-Path $VenvDir)) { throw '缺少 docreader\.venv，无法组装文档解析运行时' }
+    $HomeLine = (Get-Content (Join-Path $VenvDir 'pyvenv.cfg') | Where-Object { $_ -match '^\s*home\s*=' } | Select-Object -First 1)
+    $BasePython = (($HomeLine -split '=', 2)[1]).Trim()
+    if (-not (Test-Path (Join-Path $BasePython 'python.exe'))) {
+        throw "venv 基座解释器不可用：$BasePython"
+    }
+    New-Item -ItemType Directory -Force -Path "$RuntimeDir\python" | Out-Null
+    robocopy $BasePython "$RuntimeDir\python" /E /NFL /NDL /NJH /NJS /R:1 /W:1 | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "复制 Python 基座失败（robocopy $LASTEXITCODE）" }
+    robocopy (Join-Path $VenvDir 'Lib\site-packages') "$RuntimeDir\python\Lib\site-packages" /E /NFL /NDL /NJH /NJS /R:1 /W:1 | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "复制 site-packages 失败（robocopy $LASTEXITCODE）" }
+}
+if (-not (Test-Path "$AppDir\main.py")) {
+    Write-Host '    合并 docreader 源码与运行时 ...'
+    if (Test-Path $AppDir) { Remove-Item $AppDir -Recurse -Force }
+    robocopy (Join-Path $Root 'docreader') $AppDir /E /NFL /NDL /NJH /NJS /R:1 /W:1 `
+        /XD '.venv' '__pycache__' '.pytest_cache' 'htmlcov' /XF '*.pyc' '*.log' | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "复制 docreader 源码失败（robocopy $LASTEXITCODE）" }
+    robocopy "$RuntimeDir\python" "$AppDir\python" /E /NFL /NDL /NJH /NJS /R:1 /W:1 | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "合并运行时失败（robocopy $LASTEXITCODE）" }
+}
+$DrSize = (Get-ChildItem $AppDir -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
+Write-Host ("    docreader-app: {0:N0} MB" -f $DrSize)
+
+Write-Host '[4/5] wails build ...'
 $Shim = ($Root -replace '\\', '/') + '/cgo_shim/emutls_compat.o'
 # -nosyncgomod：不让 wails 重写 go.mod / go.sum。
 # -m：跳过编译前的 `go mod tidy`。这两项必须都要，否则 tidy 会删掉 1269 行 go.sum
@@ -61,7 +95,7 @@ try {
     Pop-Location
 }
 
-Write-Host '[4/4] 产物：'
+Write-Host '[5/5] 产物：'
 Get-ChildItem "$Root\cmd\desktop\build\bin" -File |
     Select-Object Name, @{n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } }, LastWriteTime |
     Format-Table -AutoSize

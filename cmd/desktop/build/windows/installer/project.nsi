@@ -114,6 +114,19 @@ Section
         File /r "..\..\bin\dict\*"
         SetOutPath $INSTDIR
     !endif
+
+    ; --- Local patch: bundled docreader runtime -----------------------------
+    ; Document parsing runs in a Python gRPC service. On a clean machine the
+    ; backend cannot parse anything without the interpreter and dependencies
+    ; (DOCREADER_PARSE_FAILED). dist\docreader-app is assembled by
+    ; build-desktop.ps1: docreader source + a self-contained python runtime
+    ; (base interpreter merged with site-packages, no pyvenv.cfg needed).
+    ; cmd/desktop starts it automatically when nothing listens on 50051.
+    !if /FileExists "..\..\..\..\..\dist\docreader-app\main.py"
+        SetOutPath "$INSTDIR\docreader"
+        File /r "..\..\..\..\..\dist\docreader-app\*"
+        SetOutPath $INSTDIR
+    !endif
     ; -----------------------------------------------------------------------
 
     ; Paths are relative to cmd/desktop/build/windows/installer.
