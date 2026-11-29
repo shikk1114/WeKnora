@@ -9,6 +9,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -940,7 +941,10 @@ func (h *AuthHandler) AutoSetup(c *gin.Context) {
 		return
 	}
 
-	const defaultEmail = "admin@weknora.local"
+	defaultEmail := strings.TrimSpace(os.Getenv("WEKNORA_LITE_EMAIL"))
+	if defaultEmail == "" {
+		defaultEmail = "admin@weknora.local"
+	}
 
 	user, _ := h.userService.GetUserByEmail(ctx, defaultEmail)
 	if user == nil {
