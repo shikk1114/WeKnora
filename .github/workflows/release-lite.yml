@@ -65,7 +65,7 @@ jobs:
           - os: macos-15-intel
             goos: darwin
             goarch: amd64
-          - os: macos-latest
+          - os: macos-15-intel
             goos: darwin
             goarch: arm64
     runs-on: ${{ matrix.os }}
@@ -147,7 +147,7 @@ jobs:
             platform: darwin/amd64
             arch_label: macOS_amd64
             artifact_name: desktop-macos-amd64
-          - os: macos-latest
+          - os: macos-15-intel
             platform: darwin/arm64
             arch_label: macOS_arm64
             artifact_name: desktop-macos-arm64
@@ -222,34 +222,60 @@ jobs:
         run: |
           set -euo pipefail
           case "${{ matrix.platform }}" in
-            darwin/arm64) PBS_ARCH="aarch64" ;;
-            darwin/amd64) PBS_ARCH="x86_64" ;;
+            darwin/arm64) PBS_ARCH="aarch64"; PIP_PLATFORM="macosx_13_0_arm64" ;;
+            darwin/amd64) PBS_ARCH="x86_64"; PIP_PLATFORM="macosx_13_0_x86_64" ;;
             *) echo "::error::docreader runtime is not available for ${{ matrix.platform }}"; exit 1 ;;
           esac
 
           URL="https://github.com/astral-sh/python-build-standalone/releases/download/${PBS_TAG}/cpython-${PBS_PY}+${PBS_TAG}-${PBS_ARCH}-apple-darwin-install_only.tar.gz"
           echo "Fetching ${URL}"
           curl -fsSL --retry 3 -o /tmp/pbs.tar.gz "${URL}"
-          tar -xzf /tmp/pbs.tar.gz -C /tmp
+          rm -rf /tmp/pbs && mkdir -p /tmp/pbs
+          tar -xzf /tmp/pbs.tar.gz -C /tmp/pbs
 
           rm -rf docreader/python
           mkdir -p docreader/python
-          rsync -a /tmp/python/ docreader/python/
+          rsync -a /tmp/pbs/python/ docreader/python/
           PY="docreader/python/bin/python3"
-          "${PY}" -VV
-          "${PY}" -m pip install --upgrade --no-cache-dir pip
+          SITE="docreader/python/lib/python3.12/site-packages"
 
-          # Dependency list is read from pyproject.toml so it tracks upstream.
-          "${PY}" - <<'PYEOF'
+          if [ "$(uname -m)" = "${PBS_ARCH}" ]; then
+            echo "Native install for ${PBS_ARCH}"
+            "${PY}" -VV
+            "${PY}" -m pip install --upgrade --no-cache-dir pip
+            "${PY}" - <<'PYEOF'
           import subprocess, sys, tomllib
           with open("docreader/pyproject.toml", "rb") as fh:
               deps = tomllib.load(fh)["project"]["dependencies"]
           print(f"Installing {len(deps)} docreader dependencies", flush=True)
           subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", *deps])
           PYEOF
+            "${PY}" -c "import grpc, docx, openpyxl, pandas, onnxruntime, cv2, pypdfium2; print('docreader imports OK')"
+          else
+            # The arm64 pool never allocated a machine, so the Apple Silicon
+            # bundle is cross-assembled on the Intel image: pip only downloads
+            # arm64 wheels into the target tree, nothing is executed from it.
+            # Every dependency but textract publishes a wheel, so textract is
+            # installed separately as pure python.
+            echo "Cross-installing ${PBS_ARCH} wheels on $(uname -m)"
+            mkdir -p "${SITE}"
+            python3 - "${SITE}" "${PIP_PLATFORM}" <<'PYEOF'
+          import subprocess, sys, tomllib
+          site, platform_tag = sys.argv[1], sys.argv[2]
+          deps = tomllib.load(open("docreader/pyproject.toml", "rb"))["project"]["dependencies"]
+          pure = [d for d in deps if d.split(">")[0].split("=")[0].strip().lower() == "textract"]
+          binary = [d for d in deps if d not in pure]
+          base = [sys.executable, "-m", "pip", "install", "--no-cache-dir", "--target", site, "--upgrade"]
+          print("Cross-installing %d binary deps for %s" % (len(binary), platform_tag), flush=True)
+          subprocess.check_call(base + ["--only-binary=:all:", "--platform", platform_tag,
+                                        "--python-version", "3.12", "--implementation", "cp"] + binary)
+          if pure:
+              print("Installing pure-python deps: %s" % pure, flush=True)
+              subprocess.check_call(base + ["--no-deps"] + pure)
+          PYEOF
+          fi
 
           du -sh docreader/python
-          "${PY}" -c "import grpc, docx, openpyxl, pandas, onnxruntime, cv2, pypdfium2; print('docreader imports OK')"
 
       - name: Build desktop app
         shell: bash
