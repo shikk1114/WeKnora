@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -393,6 +394,15 @@ func main() {
 	targetURL, _ := url.Parse(app.backendURL)
 	proxy := desktopAPIProxy(targetURL)
 
+	// Hand the per-process auto-setup capability to the SPA before its module
+	// scripts execute, so Lite auto-login never depends on Wails bindings being
+	// installed ahead of the router guard.
+	setupBootstrapScript := fmt.Sprintf(
+		`(function(){try{var g=window.go=window.go||{};g.main=g.main||{};g.main.App=g.main.App||{};`+
+			`if(!g.main.App.GetAutoSetupToken){g.main.App.GetAutoSetupToken=function(){return Promise.resolve(%s)}}}catch(e){}})();`,
+		strconv.Quote(app.setupToken),
+	)
+
 	// Start Wails application
 	// We use a Reverse Proxy to seamlessly proxy Wails' frontend to our Go backend
 	err := wails.Run(&options.App{
@@ -402,7 +412,7 @@ func main() {
 		DisableResize: false,
 		Menu:          AppMenu,
 		AssetServer: &assetserver.Options{
-			Handler: proxy,
+			Handler: injectBootstrapScript(proxy, setupBootstrapScript),
 		},
 		StartHidden: false, // Show window on startup
 		OnStartup:   app.startup,
@@ -583,6 +593,67 @@ func desktopAPIProxy(target *url.URL) *httputil.ReverseProxy {
 
 func isBrowserPairingRequest(req *http.Request) bool {
 	return req != nil && req.URL != nil && req.Method == http.MethodPost && req.URL.Path == "/api/v1/me/browser"
+}
+
+// htmlRecorder buffers an HTML response so a script can be spliced into <head>.
+type htmlRecorder struct {
+	header http.Header
+	status int
+	body   bytes.Buffer
+}
+
+func newHTMLRecorder() *htmlRecorder {
+	return &htmlRecorder{header: make(http.Header), status: http.StatusOK}
+}
+
+func (r *htmlRecorder) Header() http.Header         { return r.header }
+func (r *htmlRecorder) WriteHeader(code int)        { r.status = code }
+func (r *htmlRecorder) Write(p []byte) (int, error) { return r.body.Write(p) }
+
+// injectBootstrapScript splices a bootstrap script into the <head> of HTML page
+// responses. The SPA served through the reverse proxy runs its router guard
+// before Wails bindings are guaranteed to exist, so Lite auto-login needs the
+// desktop capability token available at parse time; otherwise a fresh webview
+// profile falls back to the login screen and never retries.
+func injectBootstrapScript(next http.Handler, script string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Only document navigations are buffered; static assets pass through.
+		if r.Method != http.MethodGet || !isDocumentPath(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		rec := newHTMLRecorder()
+		next.ServeHTTP(rec, r)
+		body := rec.body.Bytes()
+		if strings.HasPrefix(rec.header.Get("Content-Type"), "text/html") {
+			if idx := bytes.Index(body, []byte("</head>")); idx >= 0 {
+				out := make([]byte, 0, len(body)+len(script)+20)
+				out = append(out, body[:idx]...)
+				out = append(out, "<script>"...)
+				out = append(out, script...)
+				out = append(out, "</script>"...)
+				out = append(out, body[idx:]...)
+				body = out
+			}
+		}
+		dst := w.Header()
+		for k, vs := range rec.header {
+			dst[k] = append([]string(nil), vs...)
+		}
+		dst.Del("Content-Length")
+		w.WriteHeader(rec.status)
+		_, _ = w.Write(body)
+	})
+}
+
+// isDocumentPath reports whether a request path targets an SPA route rather than
+// a static asset, judged by the absence of a file extension in the last segment.
+func isDocumentPath(p string) bool {
+	if p == "" || p == "/" {
+		return true
+	}
+	last := p[strings.LastIndex(p, "/")+1:]
+	return !strings.Contains(last, ".")
 }
 
 // desktopBackendListenAddr returns the TCP address for the embedded Gin server (Wails desktop).
