@@ -74,11 +74,15 @@ ManifestDPIAware true
 
 Name "${INFO_PRODUCTNAME}"
 OutFile "..\..\bin\${INFO_PROJECTNAME}-${ARCH}-installer.exe" # Name of the installer's file.
-InstallDir "$PROGRAMFILES64\${INFO_COMPANYNAME}\${INFO_PRODUCTNAME}" # Default installing folder ($PROGRAMFILES is Program Files folder).
+InstallDir "D:\Program Files (x86)\${INFO_PRODUCTNAME}" # Default installing folder; falls back to $PROGRAMFILES64 in .onInit when drive D: is absent.
 ShowInstDetails show # This will always show the installation details.
 
 Function .onInit
    !insertmacro wails.checkArchitecture
+   ; Fall back to the system program files folder when drive D: is unavailable,
+   ; so this installer still works on machines without a D: volume.
+   IfFileExists "D:\*.*" +2 0
+   StrCpy $INSTDIR "$PROGRAMFILES64\${INFO_COMPANYNAME}\${INFO_PRODUCTNAME}"
 FunctionEnd
 
 Section
@@ -104,8 +108,8 @@ Section
         File /r "..\..\..\..\..\web\*"
         SetOutPath $INSTDIR
     !endif
-    !if /FileExists ".env.lite"
-        File ".env.lite"
+    !if /FileExists "..\..\..\..\..\.env.lite"
+        File "..\..\..\..\..\.env.lite"
     !endif
     ; gojieba Chinese-segmentation dictionaries (runtime dependency, loaded
     ; from ./dict next to the exe; module cache is absent on end-user PCs).
