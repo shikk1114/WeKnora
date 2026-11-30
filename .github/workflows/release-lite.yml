@@ -149,14 +149,11 @@ jobs:
             platform: darwin/arm64
             arch_label: macOS_arm64
             artifact_name: desktop-macos-arm64
-          - os: ubuntu-latest
-            platform: linux/amd64
-            arch_label: linux_amd64
-            artifact_name: desktop-linux-amd64
-          - os: windows-latest
-            platform: windows/amd64
-            arch_label: windows_amd64
-            artifact_name: desktop-windows-amd64
+          # The Windows and Linux desktop legs are intentionally not built here:
+          # the Windows runner has no sqlite3.h (the sqlite-vec build fails) and
+          # a Linux desktop build needs GTK/WebKit headers that cost more than
+          # the local build scripts, which already produce both artefacts.
+          # macOS is the platform that cannot be built locally, hence this job.
     runs-on: ${{ matrix.os }}
     env:
       CGO_ENABLED: 1
