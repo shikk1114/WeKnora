@@ -10,9 +10,11 @@ on:
         description: "Release tag (e.g. v0.2.0)"
         required: true
 
+# Keyed on the run itself: a manual dispatch must never cancel a sibling run,
+# and the macOS legs take far longer than the rest.
 concurrency:
-  group: release-lite-${{ github.ref }}
-  cancel-in-progress: true
+  group: release-lite-${{ github.run_id }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
