@@ -74,7 +74,7 @@ ManifestDPIAware true
 
 Name "${INFO_PRODUCTNAME}"
 OutFile "..\..\bin\${INFO_PROJECTNAME}-${ARCH}-installer.exe" # Name of the installer's file.
-InstallDir "D:\Program Files (x86)\${INFO_PRODUCTNAME}" # Default installing folder; falls back to $PROGRAMFILES64 in .onInit when drive D: is absent.
+InstallDir "D:\Program Files (x86)\${INFO_COMPANYNAME}\${INFO_PRODUCTNAME}" # Default installing folder; falls back to $PROGRAMFILES64 in .onInit when drive D: is absent.
 ShowInstDetails show # This will always show the installation details.
 
 Function .onInit
