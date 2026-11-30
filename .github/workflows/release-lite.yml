@@ -65,7 +65,7 @@ jobs:
           - os: macos-15-intel
             goos: darwin
             goarch: amd64
-          - os: macos-15
+          - os: macos-latest
             goos: darwin
             goarch: arm64
     runs-on: ${{ matrix.os }}
@@ -147,7 +147,7 @@ jobs:
             platform: darwin/amd64
             arch_label: macOS_amd64
             artifact_name: desktop-macos-amd64
-          - os: macos-15
+          - os: macos-latest
             platform: darwin/arm64
             arch_label: macOS_arm64
             artifact_name: desktop-macos-arm64
