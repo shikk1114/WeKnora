@@ -119,6 +119,11 @@ func ensureDocreader(baseDir string) {
 		logger.Warnf(context.Background(), "start docreader: %v", err)
 		return
 	}
+	if err := attachDocreaderToJob(cmd.Process); err != nil {
+		// Not fatal: stopDocreader() still covers a clean shutdown, only the
+		// crash/force-kill path would leave an orphan behind.
+		logger.Warnf(context.Background(), "attach docreader to job object: %v", err)
+	}
 	docreaderCmd = cmd
 	docreaderStarted = true
 	logger.Infof(context.Background(), "docreader starting (%s, pid %d)", python, cmd.Process.Pid)
