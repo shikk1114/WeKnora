@@ -55,7 +55,10 @@ func docreaderPythonCandidate(baseDir string) (python string, mainPy string, ok 
 		executable = "python.exe"
 	}
 	candidates := []string{
+		// Windows ships a flat runtime directory; POSIX runtimes (the
+		// python-build-standalone layout) keep the interpreter under bin/.
 		filepath.Join(baseDir, "docreader", "python", executable),
+		filepath.Join(baseDir, "docreader", "python", "bin", executable),
 		filepath.Join(baseDir, "dist", "docreader-runtime", "python", executable),
 	}
 	if runtime.GOOS == "windows" {
@@ -72,10 +75,6 @@ func docreaderPythonCandidate(baseDir string) (python string, mainPy string, ok 
 // ensureDocreader starts the bundled document parser when nothing listens yet.
 // Failure is non-fatal: the app still runs, only parsing is unavailable.
 func ensureDocreader(baseDir string) {
-	if runtime.GOOS != "windows" {
-		// macOS bundles ship their own launcher; keep the desktop binary passive.
-		return
-	}
 	addr := docreaderAddr()
 	if docreaderListening(addr) {
 		logger.Infof(context.Background(), "docreader already listening on %s, reusing it", addr)

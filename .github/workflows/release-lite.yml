@@ -142,10 +142,6 @@ jobs:
       matrix:
         include:
           - os: macos-14
-            platform: darwin/universal
-            arch_label: macOS_universal
-            artifact_name: desktop-macos-universal
-          - os: macos-14
             platform: darwin/amd64
             arch_label: macOS_amd64
             artifact_name: desktop-macos-amd64
@@ -212,6 +208,50 @@ jobs:
           go build -p 1 -buildvcs=false -tags "desktop,sqlite_fts5,production" -o _prebuild_tmp.exe . || true
           rm -f _prebuild_tmp.exe
 
+      # ── macOS: assemble the Python sidecar so document parsing works ──
+      # The Windows installer ships a python.exe runtime; macOS needs the same
+      # thing with a relocatable interpreter, so a python-build-standalone
+      # build is unpacked into docreader/python and the deps installed there.
+      # A universal .app cannot carry it: CPython is single-arch, so the Intel
+      # and Apple Silicon apps are built (and shipped) separately.
+      - name: Assemble docreader runtime (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          PBS_TAG: "20261124"
+          PBS_PY: "3.12.16"
+        run: |
+          set -euo pipefail
+          case "${{ matrix.platform }}" in
+            darwin/arm64) PBS_ARCH="aarch64" ;;
+            darwin/amd64) PBS_ARCH="x86_64" ;;
+            *) echo "::error::docreader runtime is not available for ${{ matrix.platform }}"; exit 1 ;;
+          esac
+
+          URL="https://github.com/astral-sh/python-build-standalone/releases/download/${PBS_TAG}/cpython-${PBS_PY}+${PBS_TAG}-${PBS_ARCH}-apple-darwin-install_only.tar.gz"
+          echo "Fetching ${URL}"
+          curl -fsSL --retry 3 -o /tmp/pbs.tar.gz "${URL}"
+          tar -xzf /tmp/pbs.tar.gz -C /tmp
+
+          rm -rf docreader/python
+          mkdir -p docreader/python
+          rsync -a /tmp/python/ docreader/python/
+          PY="docreader/python/bin/python3"
+          "${PY}" -VV
+          "${PY}" -m pip install --upgrade --no-cache-dir pip
+
+          # Dependency list is read from pyproject.toml so it tracks upstream.
+          "${PY}" - <<'PYEOF'
+          import subprocess, sys, tomllib
+          with open("docreader/pyproject.toml", "rb") as fh:
+              deps = tomllib.load(fh)["project"]["dependencies"]
+          print(f"Installing {len(deps)} docreader dependencies", flush=True)
+          subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", *deps])
+          PYEOF
+
+          du -sh docreader/python
+          "${PY}" -c "import grpc, docx, openpyxl, pandas, onnxruntime, cv2, pypdfium2; print('docreader imports OK')"
+
       - name: Build desktop app
         shell: bash
         run: |
@@ -256,7 +296,14 @@ jobs:
           bash ./scripts/copy-licenses.sh "${RESOURCES}"
 
           if [ -f .env.lite.example ]; then
-            cp .env.lite.example "${RESOURCES}/.env"
+            # Secrets must exist before the first launch, otherwise stored
+            # model credentials cannot be decrypted after a restart.
+            sed -e "s|^SYSTEM_AES_KEY=.*|SYSTEM_AES_KEY=$(openssl rand -hex 16)|" \
+                -e "s|^JWT_SECRET=.*|JWT_SECRET=$(openssl rand -hex 32)|" \
+                -e "s|^GIN_MODE=.*|GIN_MODE=release|" \
+                -e "s|^LOG_LEVEL=.*|LOG_LEVEL=info|" \
+                .env.lite.example > "${RESOURCES}/.env"
+            printf 'WEKNORA_DISABLE_DUCKDB=1\nDUCKDB_SKIP_EXTENSION_LOAD=1\n' >> "${RESOURCES}/.env"
           fi
           if [ -d migrations/sqlite ]; then
             cp -r migrations/sqlite/* "${RESOURCES}/migrations/sqlite/"
@@ -264,6 +311,14 @@ jobs:
           if [ -d config ]; then
             cp -r config/* "${RESOURCES}/config/"
           fi
+
+          # docreader: Python source plus the interpreter assembled above. The
+          # desktop binary starts it on launch, so parsing works out of the box.
+          rsync -a --exclude '.venv' --exclude '__pycache__' --exclude '*.pyc' \
+            --exclude '.pytest_cache' --exclude 'htmlcov' --exclude '*.log' \
+            docreader/ "${RESOURCES}/docreader/"
+          chmod +x "${RESOURCES}/docreader/python/bin/"* 2>/dev/null || true
+          du -sh "${RESOURCES}/docreader"
 
           DMG_NAME="WeKnora-Lite-App_${{ steps.ver.outputs.version }}_${{ matrix.arch_label }}"
 
