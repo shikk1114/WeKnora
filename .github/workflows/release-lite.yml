@@ -139,6 +139,7 @@ jobs:
 
   # ── 2b. Build Desktop APP per platform (Wails) ──
   build-desktop-app:
+    needs: build-frontend
     strategy:
       fail-fast: false
       matrix:
@@ -277,19 +278,17 @@ jobs:
 
           du -sh docreader/python
 
-      # web/ is gitignored, and wails build only compiles the Go side, so the
-      # SPA has to be produced here. main.go chdirs into Contents/Resources for
-      # a .app bundle, which is why the assets are staged next to it.
-      - name: Build frontend assets
-        run: |
-          cd frontend
-          npm ci
-          npm run build
+      # web/ is gitignored and wails build only compiles the Go side. Reuse the
+      # build-frontend artifact rather than rebuilding here: a second vite run
+      # on this runner exhausts the JS heap (exit 134). main.go chdirs into
+      # Contents/Resources for a .app bundle, which is where the SPA must land.
+      - uses: actions/download-artifact@v8
+        with:
+          name: frontend-dist
+          path: web/
 
-      - name: Stage web assets
+      - name: Verify web assets
         run: |
-          rm -rf web
-          cp -R frontend/dist web
           test -f web/index.html
           du -sh web
 
