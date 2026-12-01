@@ -79,6 +79,18 @@ if (-not (Test-Path "$AppDir\main.py")) {
 $DrSize = (Get-ChildItem $AppDir -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
 Write-Host ("    docreader-app: {0:N0} MB" -f $DrSize)
 
+# gojieba 无参构造会回退到编译期写死的模块缓存路径（构建机上的
+# .../gojieba@v1.4.7/deps/cppjieba/dict），换一台机器必定 panic。
+# internal/types/jieba_cgo.go 会优先查找 exe 同级的 dict/ 目录，因此词典
+# 必须随包分发，不能依赖开发机的 GOMODCACHE。
+Write-Host '[3/5] 复制 jieba 词典到 bin\dict ...'
+$DictSrc = Join-Path $Root 'assets\jieba-dict'
+$DictDst = Join-Path $Root 'cmd\desktop\build\bin\dict'
+if (-not (Test-Path (Join-Path $DictSrc 'jieba.dict.utf8'))) { throw "缺少分词词典：$DictSrc" }
+New-Item -ItemType Directory -Force -Path $DictDst | Out-Null
+Copy-Item (Join-Path $DictSrc '*.utf8') $DictDst -Force
+Write-Host ("    dict: {0} 个文件" -f (Get-ChildItem $DictDst -File).Count)
+
 Write-Host '[4/5] wails build ...'
 $Shim = ($Root -replace '\\', '/') + '/cgo_shim/emutls_compat.o'
 # -nosyncgomod：不让 wails 重写 go.mod / go.sum。

@@ -345,6 +345,13 @@ jobs:
           chmod +x "${RESOURCES}/docreader/python/bin/"* 2>/dev/null || true
           du -sh "${RESOURCES}/docreader"
 
+          # jieba dictionaries must sit next to the executable. Without them
+          # internal/types falls back to gojieba's compile-time default, which
+          # points at /Users/runner/go/pkg/mod/... and panics on any other Mac.
+          mkdir -p "${SRC}/Contents/MacOS/dict"
+          cp assets/jieba-dict/*.utf8 "${SRC}/Contents/MacOS/dict/"
+          ls -l "${SRC}/Contents/MacOS/dict"
+
           DMG_NAME="WeKnora-Lite-App_${{ steps.ver.outputs.version }}_${{ matrix.arch_label }}"
 
           DMG_SRC="dmg_staging"
