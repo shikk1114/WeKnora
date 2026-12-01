@@ -277,6 +277,22 @@ jobs:
 
           du -sh docreader/python
 
+      # web/ is gitignored, and wails build only compiles the Go side, so the
+      # SPA has to be produced here. main.go chdirs into Contents/Resources for
+      # a .app bundle, which is why the assets are staged next to it.
+      - name: Build frontend assets
+        run: |
+          cd frontend
+          npm ci
+          npm run build
+
+      - name: Stage web assets
+        run: |
+          rm -rf web
+          cp -R frontend/dist web
+          test -f web/index.html
+          du -sh web
+
       - name: Build desktop app
         shell: bash
         run: |
@@ -336,6 +352,14 @@ jobs:
           if [ -d config ]; then
             cp -r config/* "${RESOURCES}/config/"
           fi
+
+          # serveFrontendStatic looks for ./web; main.go chdirs to Resources for
+          # a .app bundle, so the SPA must live there. Without it the window
+          # shows the raw API error JSON instead of the UI.
+          mkdir -p "${RESOURCES}/web"
+          cp -R web/* "${RESOURCES}/web/"
+          test -f "${RESOURCES}/web/index.html"
+          du -sh "${RESOURCES}/web"
 
           # docreader: Python source plus the interpreter assembled above. The
           # desktop binary starts it on launch, so parsing works out of the box.
