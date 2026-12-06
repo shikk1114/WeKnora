@@ -33,6 +33,10 @@ interface KnowledgeItem {
   isMore?: boolean;
   stalled_minutes?: number;
   stall_state?: string;
+  // [local-folder] 二开：源文件消失的文档由后端置为 disabled 并在 metadata 留标记。
+  // 状态列据此给提示，不新增列。
+  enable_status?: string;
+  metadata?: Record<string, unknown> | null;
 }
 
 const props = defineProps<{
@@ -149,6 +153,19 @@ const computeStatus = (item: KnowledgeItem): StatusInfo => {
       icon: 'time',
       hint: t('knowledgeBase.stalledHint', { minutes: item.stalled_minutes }),
     };
+  }
+  // [local-folder] 二开：本地目录里的源文件消失。只认自己的标记，
+  // 不碰 enable_status 其它语义（待解析 / 替换中 / 移动待重解）。
+  if (item.metadata) {
+    const missing = item.metadata.local_folder_source_missing
+    if (missing === true || missing === 'true') {
+      return {
+        label: t('knowledgeBase.statusSourceMissing'),
+        theme: 'warning',
+        icon: 'error-circle',
+        hint: t('knowledgeBase.sourceMissingHint'),
+      }
+    }
   }
   if (item.parse_status === 'pending' || item.parse_status === 'processing') {
     return { label: t('knowledgeBase.statusProcessing'), theme: 'primary', icon: 'loading', spin: true };

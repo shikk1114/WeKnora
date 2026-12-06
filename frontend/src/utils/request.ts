@@ -122,6 +122,16 @@ function isPublicAuthRequest(url?: string): boolean {
   return PUBLIC_AUTH_PATHS.some(p => url.includes(p));
 }
 
+// 部分后端 handler 直接把 err.Error() 当 message 返回，形如
+// "error code: 1000, error message: 该知识库已绑定本地目录数据源…"。
+// Toast 上只需要后半句；保留原文会让人以为接口报错了。
+const BARE_ERROR_PREFIX = /^error code:\s*-?\d+,\s*error message:\s*/i;
+function userFacingError(raw?: string): string | undefined {
+  if (!raw) return raw;
+  const cleaned = raw.replace(BARE_ERROR_PREFIX, '').trim();
+  return cleaned || raw;
+}
+
 instance.interceptors.response.use(
   (response) => {
     // 根据业务状态码处理逻辑
@@ -224,7 +234,7 @@ instance.interceptors.response.use(
     }
     return Promise.reject(withHttpStatus({
       status,
-      message: errorMessage,
+      message: userFacingError(errorMessage),
       ...(typeof data === 'object' ? data : {}) 
     }, status));
   }

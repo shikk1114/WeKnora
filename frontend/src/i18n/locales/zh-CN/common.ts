@@ -287,7 +287,8 @@ export default {
     }
   },
   file: {
-    upload: '上传文件'
+    upload: '上传文件',
+    downloadFailed: '下载失败，请稍后重试'
   },
   common: {
     add: '添加',

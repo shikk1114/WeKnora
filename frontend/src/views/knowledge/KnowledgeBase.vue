@@ -2428,7 +2428,13 @@ const downloadKnowledge = async (item: KnowledgeCard) => {
       URL.revokeObjectURL(objectUrl);
     });
   } catch {
-    MessagePlugin.error(t('file.downloadFailed'));
+    // [local-folder] 二开：本地目录文档下载失败几乎只有两种原因——数据源已解绑、
+    // 或源文件被删/移走。给一句能指导操作的提示，而不是笼统的"下载失败"。
+    const isLocalFolderDoc = (item as any)?.channel === 'local_folder'
+      || Boolean((item?.metadata as any)?.local_folder_source_missing)
+    MessagePlugin.error(
+      isLocalFolderDoc ? t('knowledgeBase.downloadSourceUnavailable') : t('file.downloadFailed'),
+    );
   }
 };
 

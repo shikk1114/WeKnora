@@ -421,7 +421,8 @@ export default {
     collapse: 'Collapse'
   },
   file: {
-    upload: 'Upload File'
+    upload: 'Upload File',
+    downloadFailed: 'Download failed, please try again later'
   },
   error: {
     networkError: 'Network error, please check your connection',

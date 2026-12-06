@@ -1659,6 +1659,12 @@ export default {
     statusFailed: '失败',
     statusCancelled: '已取消',
     statusDraft: '草稿',
+    // [local-folder] 二开：本地目录里的源文件消失（或所在目录暂时读不到）时，
+    // 后端把文档标为 disabled 保留索引；这里在既有「状态」列里给一个提示，
+    // 不新增列。
+    statusSourceMissing: '源文件已删除',
+    sourceMissingHint: '该文档的源文件已从本地目录中消失，索引仍保留、但不再参与检索。把文件放回原位置后重新同步即可恢复。',
+    downloadSourceUnavailable: '原文件不可用：本地目录已解绑，或源文件已被删除。重新绑定目录或放回文件后重新同步即可恢复。',
     noDescription: '暂无描述',
     emptyKnowledgeDragDrop: '知识为空，拖放上传',
     pdfDocFormat: 'pdf、doc 格式文件，不超过{size}M',
