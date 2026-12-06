@@ -1233,9 +1233,12 @@ func sameLocalFolderRoot(a, b string) bool {
 //  1. 同租户、同知识库内存在 external_id 相同的文档行（本地目录的 external_id 就是相对路径）；
 //  2. 该行是 localfolder:// 引用，且相对路径与本次扫描一致；
 //  3. 该行指向的旧数据源已经删除（仍存活的数据源不抢它的文档）；
-//  4. 旧行登记的 local_folder_root 与新数据源根目录相同（换绑另一份目录不认领）。
+//  4. 目录身份成立，二选一：
+//     a) 旧行登记的 local_folder_root 与新数据源根目录相同；或
+//     b) 旧行是第七批之前写入的（没有 root 字段），但 local_size 与磁盘文件大小一致。
 //
 // 接管动作：只改"指向"和元数据，切片与向量沿用，随后重新解析一遍让正文跟上磁盘。
+// 同时把同一相对路径下其余"孤儿代"一并清理，避免旧版本留下的多代重复继续叠加。
 func (s *DataSourceService) adoptLocalFolderFile(
 	ctx context.Context, ds *types.DataSource, item *types.FetchedItem, metadata map[string]string,
 ) (bool, error) {
@@ -1246,39 +1249,67 @@ func (s *DataSourceService) adoptLocalFolderFile(
 	if repo == nil || item.LocalPath == "" || item.ExternalID == "" {
 		return false, nil
 	}
-	candidate, err := repo.FindByMetadataKey(
+	// external_id 在本地目录里就是相对路径，前缀查询可以一次拿到同路径的所有代
+	// （旧版本重复登记可能留下多行），再用精确相等与目录身份逐条筛。
+	candidates, err := repo.FindByMetadataKeyPrefix(
 		ctx, ds.TenantID, ds.KnowledgeBaseID, "external_id", item.ExternalID)
 	if err != nil {
 		return false, fmt.Errorf("look up adoptable local file: %w", err)
 	}
-	if candidate == nil || candidate.FilePath == "" {
-		return false, nil
-	}
-	oldDSID, oldRel, parseErr := filesvc.ParseLocalFolderPath(candidate.FilePath)
-	if parseErr != nil || oldDSID == ds.ID || oldRel != item.LocalPath {
-		return false, nil
-	}
-	// 旧数据源仍在：说明它不是"解绑遗留"，不接管。
-	if _, dsErr := s.dsRepo.FindByID(ctx, oldDSID); dsErr == nil {
-		return false, nil
-	} else if !errors.Is(dsErr, datasource.ErrDataSourceNotFound) {
-		return false, nil
-	}
 	newRoot := localFolderRootPath(ds)
-	oldMeta := map[string]interface{}{}
-	if len(candidate.Metadata) > 0 {
-		_ = json.Unmarshal(candidate.Metadata, &oldMeta)
+	var chosen *types.Knowledge
+	var chosenMeta map[string]interface{}
+	chosenRootMatched := false
+	var staleIDs []string
+	for _, cand := range candidates {
+		if cand == nil || cand.ID == "" {
+			continue
+		}
+		meta := map[string]interface{}{}
+		if len(cand.Metadata) > 0 {
+			_ = json.Unmarshal(cand.Metadata, &meta)
+		}
+		if ext, _ := meta["external_id"].(string); ext != item.ExternalID {
+			continue
+		}
+		oldDSID, oldRel, parseErr := filesvc.ParseLocalFolderPath(cand.FilePath)
+		if parseErr != nil || oldDSID == ds.ID || oldRel != item.LocalPath {
+			continue
+		}
+		// 旧数据源仍在：说明它不是"解绑遗留"，不接管。
+		if _, dsErr := s.dsRepo.FindByID(ctx, oldDSID); dsErr == nil {
+			continue
+		} else if !errors.Is(dsErr, datasource.ErrDataSourceNotFound) {
+			continue
+		}
+		oldRoot, _ := meta[types.MetaKeyLocalFolderRoot].(string)
+		rootMatched := oldRoot != "" && newRoot != "" && sameLocalFolderRoot(oldRoot, newRoot)
+		legacyMatched := oldRoot == "" &&
+			legacyLocalSizeMatches(meta, item.LocalSize) &&
+			strings.EqualFold(strings.TrimSpace(cand.Title), strings.TrimSpace(item.FileName))
+		if !rootMatched && !legacyMatched {
+			continue
+		}
+		switch {
+		case chosen == nil:
+			chosen, chosenMeta, chosenRootMatched = cand, meta, rootMatched
+		case rootMatched && !chosenRootMatched:
+			// 有根目录证据的行优先作为承接行，旧行降级为待清理。
+			staleIDs = append(staleIDs, chosen.ID)
+			chosen, chosenMeta, chosenRootMatched = cand, meta, true
+		default:
+			staleIDs = append(staleIDs, cand.ID)
+		}
 	}
-	oldRoot, _ := oldMeta[types.MetaKeyLocalFolderRoot].(string)
-	if newRoot == "" || oldRoot == "" || !sameLocalFolderRoot(oldRoot, newRoot) {
+	if chosen == nil {
 		return false, nil
 	}
 
-	newPath, err := filesvc.BuildLocalFolderPath(ds.ID, oldRel)
+	newPath, err := filesvc.BuildLocalFolderPath(ds.ID, item.LocalPath)
 	if err != nil {
 		return false, fmt.Errorf("build adopted local path: %w", err)
 	}
-	merged := oldMeta
+	merged := chosenMeta
 	for k, v := range metadata {
 		merged[k] = v
 	}
@@ -1298,16 +1329,44 @@ func (s *DataSourceService) adoptLocalFolderFile(
 	if wasMissing {
 		columns["enable_status"] = "enabled"
 	}
-	if err := repo.UpdateKnowledgeColumns(ctx, candidate.ID, columns); err != nil {
+	if err := repo.UpdateKnowledgeColumns(ctx, chosen.ID, columns); err != nil {
 		return false, fmt.Errorf("re-point adopted local file: %w", err)
 	}
-	if _, err := s.knowledgeService.ReparseKnowledge(ctx, candidate.ID, nil); err != nil {
+	// 同一相对路径的其它"孤儿代"已经没有任何数据源指向，留着只会让列表继续翻倍。
+	for _, id := range staleIDs {
+		if id == chosen.ID {
+			continue
+		}
+		if delErr := s.knowledgeService.DeleteKnowledge(ctx, id); delErr != nil {
+			logger.Warnf(ctx, "[local-folder] failed to retire stale duplicate %s: %v", id, delErr)
+			continue
+		}
+		if hErr := repo.HardDeleteKnowledge(ctx, ds.TenantID, id); hErr != nil {
+			logger.Warnf(ctx, "[local-folder] failed to hard-delete stale duplicate %s: %v", id, hErr)
+			continue
+		}
+		logger.Infof(ctx, "[local-folder] retired stale duplicate knowledge %s for %s", id, item.LocalPath)
+	}
+	if _, err := s.knowledgeService.ReparseKnowledge(ctx, chosen.ID, nil); err != nil {
 		return true, fmt.Errorf("reparse adopted local file: %w", err)
 	}
 	logger.Infof(ctx,
 		"[local-folder] adopted orphan knowledge %s: %s -> datasource %s (root=%s)",
-		candidate.ID, candidate.FilePath, ds.ID, newRoot)
+		chosen.ID, chosen.FilePath, ds.ID, newRoot)
 	return true, nil
+}
+
+// legacyLocalSizeMatches 给第七批之前写入的文档行用：那时 metadata 里还没有
+// local_folder_root，只能拿登记时的大小与磁盘当前大小比对，作为"同一个文件"的最低证据。
+func legacyLocalSizeMatches(meta map[string]interface{}, size int64) bool {
+	if size <= 0 || meta == nil {
+		return false
+	}
+	raw, _ := meta["local_size"].(string)
+	if strings.TrimSpace(raw) == "" {
+		return false
+	}
+	return raw == fmt.Sprintf("%d", size)
 }
 
 // disableMissingLocalFolderFile 处理"扫描发现源文件不在了"的引用式文档。
