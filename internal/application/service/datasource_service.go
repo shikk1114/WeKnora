@@ -1154,6 +1154,48 @@ func (s *DataSourceService) setLocalFolderSourceMissing(
 	})
 }
 
+// applyLocalFolderUpdate 处理"引用式文档的源文件变了 / 从消失中回来"。
+// 与云端数据源的区别：没有可复制的字节，文件原地不动，因此只做两件事——
+// 刷新 metadata 里的大小与时间（消失标记顺手清掉、停用的文档恢复启用），
+// 再让原文件重新解析一遍。
+func (s *DataSourceService) applyLocalFolderUpdate(
+	ctx context.Context, ds *types.DataSource, existing *types.Knowledge,
+	item *types.FetchedItem, metadata map[string]string,
+) (bool, error) {
+	meta := map[string]interface{}{}
+	if len(existing.Metadata) > 0 {
+		_ = json.Unmarshal(existing.Metadata, &meta)
+	}
+	for k, v := range metadata {
+		meta[k] = v
+	}
+	wasMissing := meta[types.MetaKeyLocalFolderSourceMissing] != nil
+	if wasMissing {
+		delete(meta, types.MetaKeyLocalFolderSourceMissing)
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return true, fmt.Errorf("marshal local folder metadata: %w", err)
+	}
+	columns := map[string]interface{}{
+		"metadata":   types.JSON(raw),
+		"updated_at": time.Now(),
+	}
+	if wasMissing {
+		columns["enable_status"] = "enabled"
+		logger.Infof(ctx, "[local-folder] source file %s is back, re-enabling knowledge %s",
+			item.LocalPath, existing.ID)
+	}
+	if err := s.knowledgeService.GetRepository().UpdateKnowledgeColumns(ctx, existing.ID, columns); err != nil {
+		return true, fmt.Errorf("update local folder metadata: %w", err)
+	}
+	if _, err := s.knowledgeService.ReparseKnowledge(ctx, existing.ID, nil); err != nil {
+		return true, fmt.Errorf("reparse local file: %w", err)
+	}
+	s.sweepStaleSubtree(ctx, ds, item)
+	return true, nil
+}
+
 // disableMissingLocalFolderFile 处理"扫描发现源文件不在了"的引用式文档。
 // 找不到对应文档说明它从未登记成功，计入跳过即可。
 func (s *DataSourceService) disableMissingLocalFolderFile(
@@ -1284,7 +1326,10 @@ func (s *DataSourceService) applyFetchedItem(
 		return false, nil
 	}
 
-	if len(item.Content) == 0 && item.URL == "" {
+	// [local-folder] 二开：本地目录条目刻意不带内容——它是"原地引用"，
+	// 只有 LocalPath；若沿用"无 Content/URL 即跳过"的旧判定，目录里的
+	// 文件会在这一步被全部丢弃（created=0/skipped=N）。
+	if len(item.Content) == 0 && item.URL == "" && item.LocalPath == "" {
 		// Check if this is an error item from the connector (failed to fetch content)
 		if errMsg, hasErr := item.Metadata["error"]; hasErr {
 			logger.Warnf(ctx, "item %q (external_id=%s) fetch failed: %s", item.Title, item.ExternalID, errMsg)
@@ -2011,6 +2056,12 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 					),
 					Knowledge: existing,
 				}
+			}
+			// [local-folder] 二开：引用式文档的"更新/恢复"没有可复制的字节，
+			// 不能走 ReplaceKnowledgeFromDataSource（它要求 item 带 Content/URL），
+			// 改为刷新元数据后让原文件重新解析一遍。
+			if item.LocalPath != "" {
+				return s.applyLocalFolderUpdate(ctx, ds, existing, item, metadata)
 			}
 			_, err := s.knowledgeService.ReplaceKnowledgeFromDataSource(
 				ctx, existing.ID, item, metadata, tagIDs, channel)
