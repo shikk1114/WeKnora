@@ -1344,6 +1344,10 @@ watch(selectedFolderPath, () => {
   clearSelection();
   resetPage();
   loadKnowledgeFiles(kbId.value);
+  // 目录行上的文档数和顶部总数来自单独的树接口，切换目录只重拉列表。
+  // 如果上一次同步的刷新通知被错过（例如定时同步），计数会一直停在旧值，
+  // 出现“列表 5 条、notes 还写 4”。切目录时顺手刷一次树，保证两边对齐。
+  void loadFolderTree(kbId.value);
 });
 
 // 监听文件上传事件
@@ -2497,6 +2501,20 @@ watch(cardList, () => {
     if (!visible.has(id)) selectedIds.value.delete(id);
   }
 }, { deep: false });
+
+// 关闭知识库设置（编辑器弹窗）时兜底刷新一次：数据源同步通常就在这里触发，
+// 即使完成通知因为面板提前关闭、刷新异常等原因没送到，回到列表也应该是新数据。
+watch(
+  () => uiStore.showKBEditorModal,
+  (visible, wasVisible) => {
+    if (!visible && wasVisible && kbId.value && !isFAQ.value) {
+      resetPage();
+      loadKnowledgeFiles(kbId.value);
+      void loadFolderTree(kbId.value);
+      void loadTags(kbId.value, true);
+    }
+  },
+);
 
 // 处理知识库编辑成功后的回调
 const handleKBEditorSuccess = (kbIdValue: string) => {
