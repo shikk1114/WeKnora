@@ -135,6 +135,8 @@ func buildItem(f fileEntry) types.FetchedItem {
 			"source_type": types.ConnectorTypeLocalFolder,
 			"local_path":  f.Rel,
 			"local_size":  strconv.FormatInt(f.Size, 10),
+			// 改名后 mtime 不变，同步层据此把新路径认回旧记录，而不是新增一条。
+			types.MetaKeyLocalFolderModified: strconv.FormatInt(f.Mod, 10),
 		},
 	}
 }

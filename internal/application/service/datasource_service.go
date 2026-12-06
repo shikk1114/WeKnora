@@ -7,10 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"mime/multipart"
+	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -1356,6 +1359,173 @@ func (s *DataSourceService) adoptLocalFolderFile(
 	return true, nil
 }
 
+// adoptLocalFolderRename 识别"同一目录内改名"：旧相对路径已经从磁盘消失，
+// 新文件大小相同、位于同一父目录，且有且只有一条同根目录的旧文档行。
+// 命中时把旧行改指向新路径并按"更新"重解析，而不是把旧行标失效、再插一条新行。
+//
+// 只做同目录 + 同大小 + 唯一候选的保守匹配：没有内容哈希可比（旧文件已不在），
+// 放宽到跨目录或多候选会把它变成"猜"，宁可退化成删除 + 新增。
+func (s *DataSourceService) adoptLocalFolderRename(
+	ctx context.Context, ds *types.DataSource, item *types.FetchedItem, metadata map[string]string,
+) (bool, error) {
+	if s.knowledgeService == nil || s.knowledgeService.GetRepository() == nil ||
+		ds == nil || item == nil || item.LocalPath == "" || item.LocalSize <= 0 ||
+		item.LocalModTime.IsZero() {
+		return false, nil
+	}
+	root := localFolderRootPath(ds)
+	if root == "" {
+		return false, nil
+	}
+	repo := s.knowledgeService.GetRepository()
+	candidates, err := repo.FindLocalFolderByRootAndSize(
+		ctx, ds.TenantID, ds.KnowledgeBaseID, root, item.LocalSize)
+	if err != nil {
+		return false, fmt.Errorf("look up rename candidates: %w", err)
+	}
+	newDir := path.Dir(item.LocalPath)
+	var chosen *types.Knowledge
+	var chosenMeta map[string]interface{}
+	for _, cand := range candidates {
+		if cand == nil || cand.ID == "" {
+			continue
+		}
+		oldDSID, oldRel, parseErr := filesvc.ParseLocalFolderPath(cand.FilePath)
+		if parseErr != nil || oldDSID != ds.ID || oldRel == item.LocalPath {
+			continue
+		}
+		// 只认同一父目录：跨目录的"删一个、加一个"更可能是两件不同的事。
+		if path.Dir(oldRel) != newDir {
+			continue
+		}
+		// 旧路径必须确实不在了，否则它只是另一份同名大小的文件。
+		if _, statErr := os.Stat(filepath.Join(root, filepath.FromSlash(oldRel))); statErr == nil {
+			continue
+		} else if !os.IsNotExist(statErr) {
+			continue
+		}
+		meta := map[string]interface{}{}
+		if len(cand.Metadata) > 0 {
+			_ = json.Unmarshal(cand.Metadata, &meta)
+		}
+		if ext, _ := meta["external_id"].(string); ext == "" || ext != oldRel {
+			continue
+		}
+		// 大小会撞车（同目录多份同大小文档），必须再对上登记时的 mtime：
+		// 改名不改 mtime，这条是"同一份文件"的硬证据；缺指纹的旧行不参与猜。
+		mod, _ := meta[types.MetaKeyLocalFolderModified].(string)
+		if mod == "" || mod != strconv.FormatInt(item.LocalModTime.UnixNano(), 10) {
+			continue
+		}
+		if chosen != nil {
+			// 仍有多个候选（同大小同 mtime 的副本），无法判断是谁改的名 → 不猜。
+			return false, nil
+		}
+		chosen, chosenMeta = cand, meta
+	}
+	if chosen == nil {
+		return false, nil
+	}
+
+	newPath, err := filesvc.BuildLocalFolderPath(ds.ID, item.LocalPath)
+	if err != nil {
+		return false, fmt.Errorf("build renamed local path: %w", err)
+	}
+	merged := chosenMeta
+	for k, v := range metadata {
+		merged[k] = v
+	}
+	wasMissing := merged[types.MetaKeyLocalFolderSourceMissing] != nil
+	delete(merged, types.MetaKeyLocalFolderSourceMissing)
+	raw, err := json.Marshal(merged)
+	if err != nil {
+		return false, fmt.Errorf("marshal renamed metadata: %w", err)
+	}
+	folderPath := ""
+	if newDir != "." && newDir != "/" {
+		folderPath = types.NormalizeKnowledgeFolderPath(newDir)
+	}
+	columns := map[string]interface{}{
+		"file_path":   newPath,
+		"file_hash":   calculateStr(newPath),
+		"file_size":   item.LocalSize,
+		"title":       item.FileName,
+		"file_name":   item.FileName,
+		"file_type":   getFileType(item.FileName),
+		"folder_path": folderPath,
+		"metadata":    types.JSON(raw),
+		"updated_at":  time.Now(),
+	}
+	if wasMissing {
+		columns["enable_status"] = "enabled"
+	}
+	if err := repo.UpdateKnowledgeColumns(ctx, chosen.ID, columns); err != nil {
+		return false, fmt.Errorf("re-point renamed local file: %w", err)
+	}
+	if _, err := s.knowledgeService.ReparseKnowledge(ctx, chosen.ID, nil); err != nil {
+		return true, fmt.Errorf("reparse renamed local file: %w", err)
+	}
+	logger.Infof(ctx,
+		"[local-folder] treated rename as update: knowledge %s %s -> %s",
+		chosen.ID, chosen.FilePath, item.LocalPath)
+	s.sweepStaleSubtree(ctx, ds, item)
+	return true, nil
+}
+
+// backfillLocalFolderFingerprints 给早期登记、metadata 里还没有 mtime 的文档行补指纹。
+// 只补磁盘上仍能 stat 到的文件；补不上的行（源文件已不在）保持原样，等用户处理。
+func (s *DataSourceService) backfillLocalFolderFingerprints(ctx context.Context, ds *types.DataSource) {
+	if s.knowledgeService == nil || s.knowledgeService.GetRepository() == nil || ds == nil {
+		return
+	}
+	root := localFolderRootPath(ds)
+	if root == "" {
+		return
+	}
+	repo := s.knowledgeService.GetRepository()
+	rows, err := repo.FindLocalFolderByRootAndSize(ctx, ds.TenantID, ds.KnowledgeBaseID, root, 0)
+	if err != nil {
+		logger.Warnf(ctx, "[local-folder] list rows for fingerprint backfill: %v", err)
+		return
+	}
+	filled := 0
+	for _, row := range rows {
+		if row == nil {
+			continue
+		}
+		dsID, rel, parseErr := filesvc.ParseLocalFolderPath(row.FilePath)
+		if parseErr != nil || dsID != ds.ID {
+			continue
+		}
+		meta := map[string]interface{}{}
+		if len(row.Metadata) > 0 {
+			_ = json.Unmarshal(row.Metadata, &meta)
+		}
+		if mod, _ := meta[types.MetaKeyLocalFolderModified].(string); mod != "" {
+			continue
+		}
+		info, statErr := os.Stat(filepath.Join(root, filepath.FromSlash(rel)))
+		if statErr != nil || info.IsDir() {
+			continue
+		}
+		meta[types.MetaKeyLocalFolderModified] = strconv.FormatInt(info.ModTime().UnixNano(), 10)
+		raw, marshalErr := json.Marshal(meta)
+		if marshalErr != nil {
+			continue
+		}
+		if updateErr := repo.UpdateKnowledgeColumns(ctx, row.ID, map[string]interface{}{
+			"metadata": types.JSON(raw),
+		}); updateErr != nil {
+			logger.Warnf(ctx, "[local-folder] backfill fingerprint for %s: %v", row.ID, updateErr)
+			continue
+		}
+		filled++
+	}
+	if filled > 0 {
+		logger.Infof(ctx, "[local-folder] backfilled mtime fingerprint for %d document(s)", filled)
+	}
+}
+
 // legacyLocalSizeMatches 给第七批之前写入的文档行用：那时 metadata 里还没有
 // local_folder_root，只能拿登记时的大小与磁盘当前大小比对，作为"同一个文件"的最低证据。
 func legacyLocalSizeMatches(meta map[string]interface{}, size int64) bool {
@@ -1928,6 +2098,10 @@ func (s *DataSourceService) processSyncStreaming(
 	if err := s.updateSyncRunResult(ctx, ds, syncLog, result, resultJSON, status, errMsg, wasPaused); err != nil {
 		return err
 	}
+	// [local-folder] 二开：本轮之前的文档行没有 mtime 指纹，补齐后才能把"改名"认成更新。
+	if ds.Type == types.ConnectorTypeLocalFolder {
+		s.backfillLocalFolderFingerprints(ctx, ds)
+	}
 	// The upgraded full pass succeeded (success or partial — per-document
 	// failures are a normal retryable condition): retire the marker so it
 	// never fires again. Failed runs returned earlier and keep it.
@@ -2266,6 +2440,12 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 			return false, adoptErr
 		} else if adopted {
 			s.sweepStaleSubtree(ctx, ds, item)
+			return true, nil
+		}
+		// [local-folder] 二开：同一目录内改名的文件按"更新"处理，而不是旧行失效 + 新行。
+		if renamed, renameErr := s.adoptLocalFolderRename(ctx, ds, item, metadata); renameErr != nil {
+			return false, renameErr
+		} else if renamed {
 			return true, nil
 		}
 		ref := types.ExternalFileRef{

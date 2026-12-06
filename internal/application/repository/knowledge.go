@@ -938,6 +938,31 @@ func (r *knowledgeRepository) FindByMetadataKeyPrefix(
 	return items, nil
 }
 
+// FindLocalFolderByRootAndSize narrows a rename lookup to rows of the same
+// bound directory and the same byte size. The caller still verifies that the
+// old relative path is gone and that the result is unambiguous.
+func (r *knowledgeRepository) FindLocalFolderByRootAndSize(
+	ctx context.Context,
+	tenantID uint64,
+	kbID, root string,
+	size int64,
+) ([]*types.Knowledge, error) {
+	if strings.TrimSpace(root) == "" {
+		return nil, nil
+	}
+	var items []*types.Knowledge
+	query := r.db.WithContext(ctx).
+		Where("tenant_id = ? AND knowledge_base_id = ? AND deleted_at IS NULL", tenantID, kbID).
+		Where("metadata->>'local_folder_root' = ?", root)
+	if size > 0 {
+		query = query.Where("file_size = ?", size)
+	}
+	if err := query.Find(&items).Error; err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 // FindByDataSourceExternalID locates a synced knowledge item without allowing
 // identical external IDs from two data sources to collide in one knowledge base.
 func (r *knowledgeRepository) FindByDataSourceExternalID(

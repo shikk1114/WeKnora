@@ -506,6 +506,11 @@ const MetaKeyLocalFolderSourceMissing = "local_folder_source_missing"
 // 换绑到另一份同名目录时按新文件处理，避免把旧文档偷偷指向别处的同名文件。
 const MetaKeyLocalFolderRoot = "local_folder_root"
 
+// [local-folder] 二开：登记时记下文件的修改时间（Unix 纳秒）。
+// 文件改名后 mtime 不变、旧路径消失，用它把新旧两条路径认成同一份文件；
+// 只比大小不够——同一目录里同大小的文件很容易有多份。
+const MetaKeyLocalFolderModified = "local_modified"
+
 // SyncDeletedItem records one document or selected resource deleted in the
 // external source system, surfaced in the sync-log drawer and resource picker.
 type SyncDeletedItem struct {

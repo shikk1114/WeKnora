@@ -370,6 +370,12 @@ type KnowledgeRepository interface {
 	// FindByMetadataKeyPrefix finds knowledge items whose metadata[key] starts
 	// with the given prefix. Used to sweep an external node's attachment sub-items.
 	FindByMetadataKeyPrefix(ctx context.Context, tenantID uint64, kbID string, key string, prefix string) ([]*types.Knowledge, error)
+	// FindLocalFolderByRootAndSize lists local_folder rows of one bound root with
+	// the given size. Used to recognise a renamed file (same root, same size,
+	// old relative path gone) as an update instead of a delete plus a new row.
+	FindLocalFolderByRootAndSize(
+		ctx context.Context, tenantID uint64, kbID, root string, size int64,
+	) ([]*types.Knowledge, error)
 	// FindByDataSourceExternalID finds a knowledge item owned by one data source
 	// and identified by the source's external item ID.
 	FindByDataSourceExternalID(
