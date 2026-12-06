@@ -2117,13 +2117,22 @@ func registerIMService(imService *imPkg.Service, cleaner interfaces.ResourceClea
 // ErrReadOnlyStorage, which is the safe-but-useless state: documents would be
 // listed and never parse.
 func registerLocalFolderRootResolver(dataSources interfaces.DataSourceRepository) {
-	file.RegisterLocalFolderRootResolver(func(ctx context.Context, dataSourceID string) (string, error) {
+	// load 把"数据源必须存在且是本地目录"这一条收敛到一处，读取与登记共用。
+	load := func(ctx context.Context, dataSourceID string) (*types.DataSource, error) {
 		ds, err := dataSources.FindByID(ctx, dataSourceID)
 		if err != nil {
-			return "", fmt.Errorf("localfolder: load data source %s: %w", dataSourceID, err)
+			return nil, fmt.Errorf("localfolder: load data source %s: %w", dataSourceID, err)
 		}
 		if ds == nil || ds.Type != types.ConnectorTypeLocalFolder {
-			return "", fmt.Errorf("localfolder: data source %s is not a local folder", dataSourceID)
+			return nil, fmt.Errorf("localfolder: data source %s is not a local folder", dataSourceID)
+		}
+		return ds, nil
+	}
+
+	file.RegisterLocalFolderRootResolver(func(ctx context.Context, dataSourceID string) (string, error) {
+		ds, err := load(ctx, dataSourceID)
+		if err != nil {
+			return "", err
 		}
 		cfg, err := ds.ParseConfig()
 		if err != nil {
@@ -2138,6 +2147,15 @@ func registerLocalFolderRootResolver(dataSources interfaces.DataSourceRepository
 			return "", types.ErrLocalFolderRootMissing
 		}
 		return root, nil
+	})
+
+	// [local-folder] 二开：登记引用前的归属校验，回答"这个数据源属于哪个知识库/租户"。
+	file.RegisterLocalFolderSourceVerifier(func(ctx context.Context, dataSourceID string) (string, uint64, error) {
+		ds, err := load(ctx, dataSourceID)
+		if err != nil {
+			return "", 0, err
+		}
+		return ds.KnowledgeBaseID, ds.TenantID, nil
 	})
 }
 

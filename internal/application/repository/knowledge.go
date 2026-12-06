@@ -434,6 +434,12 @@ func (r *knowledgeRepository) CheckKnowledgeExists(
 		Where("tenant_id = ? AND knowledge_base_id = ? AND parse_status NOT IN ?",
 			tenantID, kbID, []string{"failed", "deleting"})
 
+	// [local-folder] 二开：本地目录引用文档不参与"上传去重"。
+	// 它的 file_hash 是虚拟路径的摘要而非文件字节摘要，若参与 file_name+file_size
+	// 去重，用户之后正常上传同名同大小的另一个文件会被误判为"已存在"而拒绝。
+	// 引用文档自身的幂等由 FindByDataSourceExternalID 保证，不依赖这里。
+	query = query.Where("(file_path IS NULL OR file_path = '' OR LOWER(file_path) NOT LIKE ?)", "localfolder:%")
+
 	if params.ExcludeKnowledgeID != "" {
 		query = query.Where("id <> ?", params.ExcludeKnowledgeID)
 	}

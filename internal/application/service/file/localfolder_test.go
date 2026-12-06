@@ -250,6 +250,32 @@ func TestIsLocalFolderPath(t *testing.T) {
 	assert.True(t, strings.HasPrefix(LocalFolderScheme, "localfolder://"))
 }
 
+// [local-folder] 二开测试：登记引用前必须确认"数据源属于本知识库、本租户"。
+func TestVerifyLocalFolderReference(t *testing.T) {
+	ctx := context.Background()
+
+	// 未注册校验器时一律拒绝（fail-closed），绝不能因为"没配好"而放行。
+	RegisterLocalFolderSourceVerifier(nil)
+	require.ErrorIs(t, VerifyLocalFolderReference(ctx, "ds-1", "kb-1", 1), ErrLocalFolderSourceMismatch)
+
+	RegisterLocalFolderSourceVerifier(func(_ context.Context, dsID string) (string, uint64, error) {
+		if dsID != "ds-1" {
+			return "", 0, errors.New("datasource not found")
+		}
+		return "kb-1", 1, nil
+	})
+	t.Cleanup(func() { RegisterLocalFolderSourceVerifier(nil) })
+
+	require.NoError(t, VerifyLocalFolderReference(ctx, "ds-1", "kb-1", 1))
+	require.ErrorIs(t, VerifyLocalFolderReference(ctx, "ds-1", "kb-2", 1), ErrLocalFolderSourceMismatch,
+		"指向别的知识库必须拒绝")
+	require.ErrorIs(t, VerifyLocalFolderReference(ctx, "ds-1", "kb-1", 2), ErrLocalFolderSourceMismatch,
+		"指向别的租户必须拒绝")
+	require.Error(t, VerifyLocalFolderReference(ctx, "ds-x", "kb-1", 1), "查不到的数据源必须报错")
+	require.ErrorIs(t, VerifyLocalFolderReference(ctx, "", "kb-1", 1), ErrLocalFolderSourceMismatch)
+	require.ErrorIs(t, VerifyLocalFolderReference(ctx, "ds-1", "", 1), ErrLocalFolderSourceMismatch)
+}
+
 func TestBuildLocalFolderPath(t *testing.T) {
 	// Round trip: whatever the scanner writes must parse back to the same parts.
 	got, err := BuildLocalFolderPath("ds-1", `contracts  2024/甲方 合同.pdf`)

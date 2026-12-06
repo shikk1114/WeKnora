@@ -136,6 +136,51 @@ func BuildLocalFolderPath(datasourceID, relPath string) (string, error) {
 	return LocalFolderScheme + datasourceID + "/" + cleaned, nil
 }
 
+// [local-folder] 二开：登记引用前的归属校验。数据源仓库的 FindByID 只按 id 查，
+// 不校验租户归属，所以"这个数据源是不是本知识库、本租户的"必须在这里补上，
+// 否则将来一旦有别的入口直接调用登记接口，就能把文档指到别人的目录。
+// 未注册校验器时一律拒绝（fail-closed）。
+var (
+	ErrLocalFolderSourceMismatch = errors.New("localfolder datasource does not belong to this knowledge base")
+	localFolderSourceVerifier    atomic.Value // LocalFolderSourceVerifier
+)
+
+// LocalFolderSourceVerifier reports the knowledge base and tenant that own a
+// local_folder data source. Registered once at startup by the datasource wiring.
+type LocalFolderSourceVerifier func(ctx context.Context, datasourceID string) (kbID string, tenantID uint64, err error)
+
+// RegisterLocalFolderSourceVerifier installs the ownership check used before a
+// reference is written. Tests may call it directly.
+func RegisterLocalFolderSourceVerifier(verifier LocalFolderSourceVerifier) {
+	if verifier == nil {
+		localFolderSourceVerifier = atomic.Value{}
+		return
+	}
+	localFolderSourceVerifier.Store(verifier)
+}
+
+// VerifyLocalFolderReference fails closed unless the data source is bound to
+// exactly this knowledge base and tenant.
+func VerifyLocalFolderReference(ctx context.Context, datasourceID, kbID string, tenantID uint64) error {
+	if datasourceID == "" || kbID == "" {
+		return fmt.Errorf("%w: empty datasource or knowledge base", ErrLocalFolderSourceMismatch)
+	}
+	v := localFolderSourceVerifier.Load()
+	verifier, ok := v.(LocalFolderSourceVerifier)
+	if v == nil || !ok || verifier == nil {
+		return fmt.Errorf("%w: no local-folder source verifier registered", ErrLocalFolderSourceMismatch)
+	}
+	ownerKB, ownerTenant, err := verifier(ctx, datasourceID)
+	if err != nil {
+		return err
+	}
+	if ownerKB != kbID || ownerTenant != tenantID {
+		return fmt.Errorf("%w: datasource=%s owner_kb=%s owner_tenant=%d want_kb=%s want_tenant=%d",
+			ErrLocalFolderSourceMismatch, datasourceID, ownerKB, ownerTenant, kbID, tenantID)
+	}
+	return nil
+}
+
 // localFolderFileService is a read-only FileService backed by files that stay
 // in the user's directory. Only GetFile is functional; every mutating method
 // fails so a bug elsewhere cannot destroy source files.

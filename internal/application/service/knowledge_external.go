@@ -73,14 +73,21 @@ func (s *knowledgeService) RegisterExternalFile(ctx context.Context, kbID string
 		folderPath = types.NormalizeKnowledgeFolderPath(safeFolder)
 	}
 
+	tenantID := ctx.Value(types.TenantIDContextKey).(uint64)
+
+	// [local-folder] 二开：先确认这个数据源确实属于当前知识库与租户，再写引用。
+	// 数据源仓库按 id 查询、不带租户条件，这道校验是唯一的归属关卡。
+	if err := filesvc.VerifyLocalFolderReference(ctx, ref.DataSourceID, kbID, tenantID); err != nil {
+		logger.Errorf(ctx, "Refused to register external file: %v", err)
+		return nil, err
+	}
+
 	// The virtual path is the only pointer to the user's file. BuildLocalFolderPath
 	// rejects values that could escape the bound root.
 	filePath, err := filesvc.BuildLocalFolderPath(ref.DataSourceID, ref.RelPath)
 	if err != nil {
 		return nil, werrors.NewBadRequestError("本地文件路径非法: " + err.Error())
 	}
-
-	tenantID := ctx.Value(types.TenantIDContextKey).(uint64)
 
 	// Re-registering the same file under the same data source is idempotent: the
 	// caller (datasource sync) decides whether that counts as "unchanged" or as a
