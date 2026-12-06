@@ -394,6 +394,11 @@ func (s *DataSourceService) DeleteDataSource(ctx context.Context, id string) err
 		logger.Errorf(ctx, "failed to delete data source: %v", err)
 		return err
 	}
+	// [local-folder] 二开：解绑后原文件不再可访问，给遗留文档行打标记，
+	// 让列表显示「目录已解绑」，而不是继续显示「已完成」。
+	if existing.Type == types.ConnectorTypeLocalFolder {
+		s.markLocalFolderDocsUnbound(ctx, existing)
+	}
 
 	// Remove cron schedule
 	s.scheduler.Remove(id)
@@ -1318,6 +1323,8 @@ func (s *DataSourceService) adoptLocalFolderFile(
 	}
 	wasMissing := merged[types.MetaKeyLocalFolderSourceMissing] != nil
 	delete(merged, types.MetaKeyLocalFolderSourceMissing)
+	wasMissing = wasMissing || merged[types.MetaKeyLocalFolderUnbound] != nil
+	delete(merged, types.MetaKeyLocalFolderUnbound)
 	raw, err := json.Marshal(merged)
 	if err != nil {
 		return false, fmt.Errorf("marshal adopted metadata: %w", err)
@@ -1437,6 +1444,8 @@ func (s *DataSourceService) adoptLocalFolderRename(
 	}
 	wasMissing := merged[types.MetaKeyLocalFolderSourceMissing] != nil
 	delete(merged, types.MetaKeyLocalFolderSourceMissing)
+	wasMissing = wasMissing || merged[types.MetaKeyLocalFolderUnbound] != nil
+	delete(merged, types.MetaKeyLocalFolderUnbound)
 	raw, err := json.Marshal(merged)
 	if err != nil {
 		return false, fmt.Errorf("marshal renamed metadata: %w", err)
@@ -1470,6 +1479,61 @@ func (s *DataSourceService) adoptLocalFolderRename(
 		chosen.ID, chosen.FilePath, item.LocalPath)
 	s.sweepStaleSubtree(ctx, ds, item)
 	return true, nil
+}
+
+// markLocalFolderDocsUnbound 在解绑本地目录数据源后，给仍指向它的文档行打标记。
+// 只改 metadata，不动解析状态与索引：解绑默认保留索引（见方案 §7），
+// 重绑同一目录并认领时由 adopt* 清掉这个标记。
+func (s *DataSourceService) markLocalFolderDocsUnbound(ctx context.Context, ds *types.DataSource) {
+	if s.knowledgeService == nil || s.knowledgeService.GetRepository() == nil || ds == nil {
+		return
+	}
+	root := localFolderRootPath(ds)
+	if root == "" {
+		return
+	}
+	repo := s.knowledgeService.GetRepository()
+	rows, err := repo.FindLocalFolderByRootAndSize(ctx, ds.TenantID, ds.KnowledgeBaseID, root, 0)
+	if err != nil {
+		logger.Warnf(ctx, "[local-folder] list rows for unbound mark: %v", err)
+		return
+	}
+	marked := 0
+	for _, row := range rows {
+		if row == nil {
+			continue
+		}
+		dsID, _, parseErr := filesvc.ParseLocalFolderPath(row.FilePath)
+		if parseErr != nil || dsID != ds.ID {
+			continue
+		}
+		meta := map[string]interface{}{}
+		if len(row.Metadata) > 0 {
+			_ = json.Unmarshal(row.Metadata, &meta)
+		}
+		if meta[types.MetaKeyLocalFolderSourceMissing] != nil {
+			// 源文件本来就已缺失，保留更强的「源文件已删除」提示。
+			continue
+		}
+		if v, _ := meta[types.MetaKeyLocalFolderUnbound].(string); v == "true" {
+			continue
+		}
+		meta[types.MetaKeyLocalFolderUnbound] = "true"
+		raw, marshalErr := json.Marshal(meta)
+		if marshalErr != nil {
+			continue
+		}
+		if updateErr := repo.UpdateKnowledgeColumns(ctx, row.ID, map[string]interface{}{
+			"metadata": types.JSON(raw),
+		}); updateErr != nil {
+			logger.Warnf(ctx, "[local-folder] mark unbound for %s: %v", row.ID, updateErr)
+			continue
+		}
+		marked++
+	}
+	if marked > 0 {
+		logger.Infof(ctx, "[local-folder] marked %d document(s) as unbound (ds=%s)", marked, ds.ID)
+	}
 }
 
 // backfillLocalFolderFingerprints 给早期登记、metadata 里还没有 mtime 的文档行补指纹。

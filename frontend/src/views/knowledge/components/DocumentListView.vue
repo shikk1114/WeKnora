@@ -166,6 +166,17 @@ const computeStatus = (item: KnowledgeItem): StatusInfo => {
         hint: t('knowledgeBase.sourceMissingHint'),
       }
     }
+    // [local-folder] 二开：目录已解绑，索引还在、原文件不可访问。
+    // 比「已完成」更准确，也不和「源文件已删除」混用。
+    const unbound = item.metadata.local_folder_unbound
+    if (unbound === true || unbound === 'true') {
+      return {
+        label: t('knowledgeBase.statusFolderUnbound'),
+        theme: 'warning',
+        icon: 'link',
+        hint: t('knowledgeBase.folderUnboundHint'),
+      }
+    }
   }
   if (item.parse_status === 'pending' || item.parse_status === 'processing') {
     return { label: t('knowledgeBase.statusProcessing'), theme: 'primary', icon: 'loading', spin: true };

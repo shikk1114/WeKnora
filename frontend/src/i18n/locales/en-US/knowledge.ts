@@ -381,6 +381,8 @@ export default {
     statusDraft: 'Draft',
     statusSourceMissing: 'Source file deleted',
     sourceMissingHint: 'The source file no longer exists in the local folder. Its index is kept but excluded from retrieval; put the file back and sync again to restore it.',
+    statusFolderUnbound: 'Folder unbound',
+    folderUnboundHint: 'The local folder for this document is unbound. Its index is kept and retrieval still works, but the original file cannot be previewed or downloaded until the same folder is bound and synced again.',
     downloadSourceUnavailable: 'The original file is unavailable: the local folder is unbound or the source file was deleted. Rebind the folder or put the file back, then sync again.',
     noDescription: 'No description',
     emptyKnowledgeDragDrop: 'Knowledge is empty, drag and drop to upload',

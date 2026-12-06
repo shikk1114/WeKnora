@@ -511,6 +511,10 @@ const MetaKeyLocalFolderRoot = "local_folder_root"
 // 只比大小不够——同一目录里同大小的文件很容易有多份。
 const MetaKeyLocalFolderModified = "local_modified"
 
+// [local-folder] 二开：目录被解绑后给遗留文档行打的标记。
+// 文档与索引都保留，但原文件已无法访问；重绑同一目录并认领时清除。
+const MetaKeyLocalFolderUnbound = "local_folder_unbound"
+
 // SyncDeletedItem records one document or selected resource deleted in the
 // external source system, surfaced in the sync-log drawer and resource picker.
 type SyncDeletedItem struct {
