@@ -370,6 +370,18 @@ var ConnectorMetadataRegistry = map[string]ConnectorMetadata{
 		AuthType:     "password",
 		Capabilities: []string{"incremental", "hierarchical", "deletion_sync"},
 	},
+	// [local-folder] 二开：第 20 个连接器。不需要账号授权，绑定的是本机目录；
+	// 文件不复制、不改名、不改结构，文档只保存指向原文件的只读引用。
+	types.ConnectorTypeLocalFolder: {
+		Type:        types.ConnectorTypeLocalFolder,
+		Name:        "本地文件夹 (Local Folder)",
+		Description: "Reference a folder on this machine in place — no copy, no rename, no restructuring",
+		Priority:    15,
+		AuthType:    "none",
+		Capabilities: []string{
+			"incremental", "hierarchical", "read_only", "no_auth",
+		},
+	},
 }
 
 // ListAvailableConnectors returns all available connector metadata

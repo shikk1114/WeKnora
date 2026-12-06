@@ -71,6 +71,8 @@ import (
 	"github.com/Tencent/WeKnora/internal/datasource/connector/feishu/wiki"
 	gitlabConnector "github.com/Tencent/WeKnora/internal/datasource/connector/gitlab"
 	imaConnector "github.com/Tencent/WeKnora/internal/datasource/connector/ima"
+	// [local-folder] 二开：本地目录连接器（第 20 个），只读引用用户本机目录。
+	localfolderConnector "github.com/Tencent/WeKnora/internal/datasource/connector/localfolder"
 	nextcloudConnector "github.com/Tencent/WeKnora/internal/datasource/connector/nextcloud"
 	notionConnector "github.com/Tencent/WeKnora/internal/datasource/connector/notion"
 	rssConnector "github.com/Tencent/WeKnora/internal/datasource/connector/rss"
@@ -2208,6 +2210,11 @@ func initConnectorRegistry() (*datasource.ConnectorRegistry, error) {
 	}
 	if err := registry.Register(nextcloudConnector.NewConnector()); err != nil {
 		errs = errors.Join(errs, fmt.Errorf("register nextcloud connector: %w", err))
+	}
+	// [local-folder] 二开：本地目录连接器。复用同一套注册/调度/日志框架，
+	// 因此无需在 service 层为它单开分支。
+	if err := registry.Register(localfolderConnector.NewConnector()); err != nil {
+		errs = errors.Join(errs, fmt.Errorf("register local folder connector: %w", err))
 	}
 
 	// Future connectors will be registered here:

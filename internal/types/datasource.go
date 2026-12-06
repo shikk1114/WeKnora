@@ -496,6 +496,11 @@ type SyncResult struct {
 // directly selected resource in config.resource_ids has been deleted upstream.
 const MetaKeySelectedResourceDeleted = "selected_resource_deleted"
 
+// [local-folder] 二开：本地目录源文件消失时写到文档 metadata 的标记。
+// 它把"源文件不在了"与"用户手动停用了这篇文档"区分开：
+// 只有带这个标记的文档，才会在源文件回到原路径时被同步自动恢复。
+const MetaKeyLocalFolderSourceMissing = "local_folder_source_missing"
+
 // SyncDeletedItem records one document or selected resource deleted in the
 // external source system, surfaced in the sync-log drawer and resource picker.
 type SyncDeletedItem struct {

@@ -1,0 +1,207 @@
+package localfolder
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/Tencent/WeKnora/internal/datasource"
+)
+
+// 内置硬忽略文件：Office 临时锁文件、系统缩略图缓存。
+// 它们要么解析必然失败，要么是二进制噪声，任何配置下都不入库。
+var builtinIgnoredFiles = map[string]bool{
+	"thumbs.db": true, "desktop.ini": true, ".ds_store": true,
+}
+
+var builtinFilePatterns = []string{"~$*", ".~lock.*"}
+
+// scanStats 记录本次扫描的过滤明细，用于同步日志与"预览"统计。
+type scanStats struct {
+	Scanned     int // 实际读到的目录项
+	Files       int // 进入同步范围的文件
+	Hidden      int // 点开头或系统隐藏属性
+	IgnoredDirs int // 内置/用户排除的文件夹
+	Links       int // 符号链接、目录联接、快捷方式
+	Unsupported int // 扩展名不在可解析范围内
+	TooLarge    int // 超过单文件上限
+	Empty       int // 空文件
+	Unreadable  int // 无权限读取的目录
+}
+
+type fileEntry struct {
+	Rel  string // 相对根目录、'/' 分隔
+	Abs  string
+	Name string
+	Size int64
+	Mod  int64 // UnixNano，供指纹使用
+}
+
+// walk 深度优先遍历选中的范围，对每个进入范围的文件调用 fn。
+// 采用显式栈而非递归：目录层级不可控，递归有爆栈风险。
+func (c config) walk(ctx context.Context, fn func(fileEntry) error) (scanStats, error) {
+	var stats scanStats
+	roots := c.roots
+	if len(roots) == 0 {
+		roots = []string{""}
+	}
+	type pending struct {
+		rel   string
+		depth int
+	}
+	for _, rootRel := range roots {
+		if err := ctx.Err(); err != nil {
+			return stats, errors.Join(datasource.ErrSyncCanceled, err)
+		}
+		startAbs := c.root
+		if rootRel != "" {
+			startAbs = filepath.Join(c.root, filepath.FromSlash(rootRel))
+		}
+		info, err := os.Stat(startAbs)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return stats, fmt.Errorf("%w: 选中的文件夹已不存在：%s", datasource.ErrResourceNotFound, rootRel)
+			}
+			return stats, fmt.Errorf("%w: 无法访问 %s: %v", datasource.ErrFetchFailed, rootRel, err)
+		}
+		if !info.IsDir() {
+			// 用户直接选中了单个文件。
+			if c.includes(info.Name()) && info.Size() > 0 && info.Size() <= c.limit {
+				stats.Scanned++
+				stats.Files++
+				if err := fn(fileEntry{
+					Rel: rootRel, Abs: startAbs, Name: info.Name(),
+					Size: info.Size(), Mod: info.ModTime().UnixNano(),
+				}); err != nil {
+					return stats, err
+				}
+			}
+			continue
+		}
+
+		stack := []pending{{rel: rootRel, depth: 0}}
+		for len(stack) > 0 {
+			if err := ctx.Err(); err != nil {
+				return stats, errors.Join(datasource.ErrSyncCanceled, err)
+			}
+			cur := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if cur.depth > maxScanDepth {
+				continue
+			}
+			dirAbs := c.root
+			if cur.rel != "" {
+				dirAbs = filepath.Join(c.root, filepath.FromSlash(cur.rel))
+			}
+			entries, err := os.ReadDir(dirAbs)
+			if err != nil {
+				if os.IsPermission(err) {
+					stats.Unreadable++
+					continue
+				}
+				if os.IsNotExist(err) {
+					// 扫描途中目录被删：交给后续 reconcile 按"文件消失"处理。
+					continue
+				}
+				return stats, fmt.Errorf("%w: 读取目录失败 %s: %v", datasource.ErrFetchFailed, cur.rel, err)
+			}
+			// 逆序压栈，保证按文件名正序遍历。
+			for i := len(entries) - 1; i >= 0; i-- {
+				entry := entries[i]
+				stats.Scanned++
+				if stats.Scanned > maxScanEntries {
+					return stats, fmt.Errorf("%w: 目录内文件过多（超过 %d 项），请缩小绑定范围或设置排除规则",
+						datasource.ErrInvalidConfig, maxScanEntries)
+				}
+				name := entry.Name()
+				rel := name
+				if cur.rel != "" {
+					rel = cur.rel + "/" + name
+				}
+				abs := filepath.Join(dirAbs, name)
+
+				if strings.HasPrefix(name, ".") {
+					stats.Hidden++
+					continue
+				}
+				info, err := entry.Info()
+				if err != nil {
+					stats.Unreadable++
+					continue
+				}
+				// 符号链接 / 目录联接 / 快捷方式一律不跟随：
+				// 跟随会跨越绑定范围，还可能形成环（套娃）。
+				if isLink(abs, info) {
+					stats.Links++
+					continue
+				}
+				if isHiddenAttr(abs) {
+					stats.Hidden++
+					continue
+				}
+				if entry.IsDir() {
+					if c.ignoreDir(rel) {
+						stats.IgnoredDirs++
+						continue
+					}
+					stack = append(stack, pending{rel: rel, depth: cur.depth + 1})
+					continue
+				}
+				base := strings.ToLower(name)
+				if builtinIgnoredFiles[base] || c.matchBuiltin(base) {
+					stats.IgnoredDirs++
+					continue
+				}
+				if c.matchPattern(base) {
+					stats.IgnoredDirs++
+					continue
+				}
+				if !c.includes(name) {
+					stats.Unsupported++
+					continue
+				}
+				if info.Size() == 0 {
+					stats.Empty++
+					continue
+				}
+				if c.limit > 0 && info.Size() > c.limit {
+					stats.TooLarge++
+					continue
+				}
+				stats.Files++
+				if err := fn(fileEntry{
+					Rel: rel, Abs: abs, Name: name,
+					Size: info.Size(), Mod: info.ModTime().UnixNano(),
+				}); err != nil {
+					return stats, err
+				}
+			}
+		}
+	}
+	return stats, nil
+}
+
+func (c config) matchBuiltin(base string) bool {
+	for _, p := range builtinFilePatterns {
+		if ok, _ := filepath.Match(p, base); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// isLink 判定符号链接与 Windows 目录联接。
+// [local-folder] 二开：Windows 上目录联接（junction）不会带 ModeSymlink，
+// 用 EvalSymlinks 也会报"找不到路径"，只有 Readlink 能识别，故二者并用。
+func isLink(abs string, info os.FileInfo) bool {
+	if info.Mode()&os.ModeSymlink != 0 {
+		return true
+	}
+	if _, err := os.Readlink(abs); err == nil {
+		return true
+	}
+	return false
+}

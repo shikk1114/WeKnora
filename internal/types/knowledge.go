@@ -39,6 +39,8 @@ const (
 	ChannelIMA              = "ima"               // Tencent IMA (ima.qq.com)
 	ChannelSeafile          = "seafile"           // Seafile
 	ChannelNextcloud        = "nextcloud"         // Nextcloud
+	// [local-folder] 二开：本地目录数据源登记进来的文档，来源标为本地目录。
+	ChannelLocalFolder = "local_folder" // Local folder (referenced in place)
 )
 
 // Knowledge parse status constants

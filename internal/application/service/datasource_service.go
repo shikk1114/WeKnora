@@ -90,6 +90,13 @@ func (s *DataSourceService) CreateDataSource(ctx context.Context, ds *types.Data
 		return nil, err
 	}
 
+	// [local-folder] 二开：本地目录是"引用本机文件"，与云端数据源"托管副本"是两套
+	// 删除与同步语义。为保证一个知识库内文档来源单一，二者不允许共存，
+	// 且本地目录最多绑定一个。
+	if err := s.checkLocalFolderBinding(ctx, ds); err != nil {
+		return nil, err
+	}
+
 	// Validate configuration
 	if cfg, err := ds.ParseConfig(); err == nil && cfg != nil {
 		cfg.StripNonSecretCredentials(ds.Type)
@@ -394,6 +401,38 @@ func (s *DataSourceService) DeleteDataSource(ctx context.Context, id string) err
 	recordKBActivity(ctx, s.audit, existing.TenantID, existing.KnowledgeBaseID, types.AuditActionDataSourceDeleted,
 		"data_source", existing.ID, types.AuditOutcomeSuccess,
 		map[string]any{"name": existing.Name, "type": existing.Type})
+	return nil
+}
+
+// checkLocalFolderBinding 保证"一个知识库最多绑定一个本地目录数据源，且不与其它类型共存"。
+// 非本地目录类型且库里没有本地目录时直接放行，对官方 19 个连接器零影响。
+func (s *DataSourceService) checkLocalFolderBinding(ctx context.Context, ds *types.DataSource) error {
+	if ds.Type != types.ConnectorTypeLocalFolder {
+		existing, err := s.dsRepo.FindByKnowledgeBase(ctx, ds.KnowledgeBaseID)
+		if err != nil {
+			return err
+		}
+		for _, other := range existing {
+			if other.Type == types.ConnectorTypeLocalFolder {
+				return werrors.NewBadRequestError(
+					"该知识库已绑定本地目录数据源，不能再添加其它类型的数据源；请先解绑本地目录")
+			}
+		}
+		return nil
+	}
+	existing, err := s.dsRepo.FindByKnowledgeBase(ctx, ds.KnowledgeBaseID)
+	if err != nil {
+		return err
+	}
+	for _, other := range existing {
+		if other.Type == types.ConnectorTypeLocalFolder {
+			return werrors.NewBadRequestError("该知识库已绑定本地目录数据源，一个知识库最多绑定一个")
+		}
+		if other.ID != ds.ID {
+			return werrors.NewBadRequestError(
+				"该知识库已有其它数据源，本地目录数据源不能与之共存；请先解绑现有数据源")
+		}
+	}
 	return nil
 }
 
@@ -1081,6 +1120,72 @@ func fetchFailureSyncError(item *types.FetchedItem, rawMsg string) types.SyncIte
 	return e
 }
 
+// [local-folder] 二开：把"源文件在/不在"落到文档的启用状态上。
+// missing=true  → 停用（检索不再命中，正文、切片、向量全部保留）
+// missing=false → 恢复启用，但只对带标记的文档生效，用户手动停用的不受影响
+func (s *DataSourceService) setLocalFolderSourceMissing(
+	ctx context.Context, knowledge *types.Knowledge, missing bool,
+) error {
+	if knowledge == nil || knowledge.ID == "" {
+		return nil
+	}
+	meta := map[string]interface{}{}
+	if len(knowledge.Metadata) > 0 {
+		_ = json.Unmarshal(knowledge.Metadata, &meta)
+	}
+	status := "enabled"
+	if missing {
+		meta[types.MetaKeyLocalFolderSourceMissing] = "true"
+		status = "disabled"
+	} else {
+		if _, wasMissing := meta[types.MetaKeyLocalFolderSourceMissing]; !wasMissing {
+			return nil
+		}
+		delete(meta, types.MetaKeyLocalFolderSourceMissing)
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	return s.knowledgeService.GetRepository().UpdateKnowledgeColumns(ctx, knowledge.ID, map[string]interface{}{
+		"enable_status": status,
+		"metadata":      types.JSON(raw),
+		"updated_at":    time.Now(),
+	})
+}
+
+// disableMissingLocalFolderFile 处理"扫描发现源文件不在了"的引用式文档。
+// 找不到对应文档说明它从未登记成功，计入跳过即可。
+func (s *DataSourceService) disableMissingLocalFolderFile(
+	ctx context.Context, ds *types.DataSource, item *types.FetchedItem, result *types.SyncResult,
+) error {
+	if item.ExternalID == "" || s.knowledgeService == nil || s.knowledgeService.GetRepository() == nil {
+		result.Skipped++
+		return nil
+	}
+	existing, err := s.knowledgeService.GetRepository().FindByDataSourceExternalID(
+		ctx, ds.TenantID, ds.KnowledgeBaseID, ds.ID, item.ExternalID,
+	)
+	if err != nil {
+		result.Failed++
+		logger.Errorf(ctx, "failed to look up local folder knowledge for %s: %v", item.ExternalID, err)
+		return nil
+	}
+	if existing == nil || existing.EnableStatus == "disabled" {
+		result.Skipped++
+		return nil
+	}
+	if err := s.setLocalFolderSourceMissing(ctx, existing, true); err != nil {
+		result.Failed++
+		logger.Errorf(ctx, "failed to disable missing local file %s: %v", item.ExternalID, err)
+		return nil
+	}
+	result.Skipped++
+	logger.Warnf(ctx, "local file is gone, disabled knowledge %s (source missing): %s",
+		existing.ID, item.LocalPath)
+	return nil
+}
+
 // applyFetchedItem writes a single fetched item into the knowledge base and
 // updates result counters. It is the shared core of the batch loop and the
 // streaming handler so item classification (deleted / empty / ingest outcome)
@@ -1092,6 +1197,12 @@ func (s *DataSourceService) applyFetchedItem(
 	tagIDs []string, result *types.SyncResult,
 ) (nonBlockingFailure bool, ingestErr error) {
 	if item.IsDeleted {
+		// [local-folder] 二开：本地目录的源文件消失时，默认不删索引，只把文档置为失效
+		//（不参与召回、但正文与向量都保留），文件回到原路径后自动恢复。
+		// 只有用户显式开启"同步删除"时，才走下面的真实删除分支。
+		if item.LocalPath != "" && !ds.SyncDeletions {
+			return false, s.disableMissingLocalFolderFile(ctx, ds, item, result)
+		}
 		selectedDeleted := item.Metadata[types.MetaKeySelectedResourceDeleted] == "true"
 		if !ds.SyncDeletions {
 			if selectedDeleted {
@@ -1935,6 +2046,13 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 			// error: the sync reports it as unchanged instead of failing the round.
 			var dupErr *types.DuplicateKnowledgeError
 			if errors.As(err, &dupErr) {
+				// [local-folder] 二开：文件回到原路径时，把当初因"源文件消失"停用的文档
+				// 自动恢复；用户手动停用的文档没有该标记，不会被动打开。
+				if dupErr.Knowledge != nil {
+					if reviveErr := s.setLocalFolderSourceMissing(ctx, dupErr.Knowledge, false); reviveErr != nil {
+						logger.Warnf(ctx, "failed to revive local file %s: %v", item.LocalPath, reviveErr)
+					}
+				}
 				return false, nil
 			}
 			return false, err
