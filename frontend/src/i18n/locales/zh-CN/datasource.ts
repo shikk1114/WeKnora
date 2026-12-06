@@ -837,6 +837,8 @@ export default {
       pathLabel: '目录路径',
       pathPlaceholder: '例如 D:\\资料\\产品文档',
       pathHint: '填本机上的绝对路径。绑定的文件夹就是知识库的文档来源，不支持绑定整块磁盘或整个用户目录。',
+      rootImmutableHint: '目录已绑定，不支持直接更换。如需换到别的文件夹，请删除当前数据源后重新创建；旧文档会保留并标记为「目录已解绑」。',
+      rootChangeBlocked: '绑定的目录不支持直接修改，请删除当前数据源后重新创建。',
       inPlaceHint: '文件不会被复制、改名或移动，知识库只读取原位置的文件；在磁盘上改动文件后，下次同步会自动更新。',
       allowNetworkLabel: '允许网络路径',
       allowNetworkHint: '默认关闭。开启后可绑定 UNC 路径（\\\\服务器\\共享）；NAS 建议先映射为本地盘符再绑定。',

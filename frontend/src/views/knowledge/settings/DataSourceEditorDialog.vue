@@ -1456,6 +1456,13 @@ function validateStep1Fields(): boolean {
       MessagePlugin.warning(`${t('datasource.localFolder.pathLabel')} ${t('datasource.isRequired')}`)
       return false
     }
+    // 后端连接器用游标里的根目录识别“换了目录”，换根会让同步直接失败。
+    // 编辑态已把输入框置灰，这里再兜一层，避免其它路径（脚本/旧缓存）改到值。
+    const savedRoot = String(props.dataSource?.config?.settings?.root_path || '').trim()
+    if (isEdit.value && savedRoot && root !== savedRoot) {
+      MessagePlugin.warning(t('datasource.localFolder.rootChangeBlocked'))
+      return false
+    }
     return true
   }
 
@@ -1993,8 +2000,11 @@ const drawerConfirmText = computed(() => {
           <t-input
             v-model="form.config.settings.root_path"
             :placeholder="t('datasource.localFolder.pathPlaceholder')"
+            :disabled="isEdit"
           />
-          <p class="form-desc">{{ t('datasource.localFolder.pathHint') }}</p>
+          <p class="form-desc">
+            {{ t(isEdit ? 'datasource.localFolder.rootImmutableHint' : 'datasource.localFolder.pathHint') }}
+          </p>
         </div>
 
         <div class="form-item">

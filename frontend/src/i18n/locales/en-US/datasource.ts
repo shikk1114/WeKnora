@@ -511,6 +511,8 @@ export default {
       pathLabel: 'Folder path',
       pathPlaceholder: 'e.g. D:\\Documents\\Product',
       pathHint: 'An absolute path on this machine. The folder you bind is the document source of this knowledge base; whole drives and the home directory are not allowed.',
+      rootImmutableHint: 'The folder cannot be changed after binding. To switch to another folder, delete this data source and create a new one; existing documents stay and are marked as "Folder unbound".',
+      rootChangeBlocked: 'The bound folder cannot be changed directly; delete this data source and create a new one.',
       inPlaceHint: 'Files are not copied, renamed or moved. WeKnora reads them where they are; changes on disk are picked up by the next sync.',
       allowNetworkLabel: 'Allow network paths',
       allowNetworkHint: 'Off by default. Turning it on accepts UNC paths (\\\\server\\share); mapping the NAS to a drive letter is the safer choice.',
