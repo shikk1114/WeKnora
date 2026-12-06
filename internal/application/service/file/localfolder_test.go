@@ -276,6 +276,23 @@ func TestVerifyLocalFolderReference(t *testing.T) {
 	require.ErrorIs(t, VerifyLocalFolderReference(ctx, "ds-1", "", 1), ErrLocalFolderSourceMismatch)
 }
 
+// [local-folder] 二开测试：上传闸门的判定。未注册时视为"未绑定"，不影响既有上传。
+func TestKnowledgeBaseHasLocalFolder(t *testing.T) {
+	ctx := context.Background()
+
+	RegisterLocalFolderBindingChecker(nil)
+	require.False(t, KnowledgeBaseHasLocalFolder(ctx, "kb-1"))
+
+	RegisterLocalFolderBindingChecker(func(_ context.Context, kbID string) (bool, error) {
+		return kbID == "kb-bound", nil
+	})
+	t.Cleanup(func() { RegisterLocalFolderBindingChecker(nil) })
+
+	require.True(t, KnowledgeBaseHasLocalFolder(ctx, "kb-bound"))
+	require.False(t, KnowledgeBaseHasLocalFolder(ctx, "kb-free"))
+	require.False(t, KnowledgeBaseHasLocalFolder(ctx, ""))
+}
+
 func TestBuildLocalFolderPath(t *testing.T) {
 	// Round trip: whatever the scanner writes must parse back to the same parts.
 	got, err := BuildLocalFolderPath("ds-1", `contracts  2024/甲方 合同.pdf`)

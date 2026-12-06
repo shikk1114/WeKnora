@@ -41,6 +41,11 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 ) (*types.Knowledge, error) {
 	logger.Info(ctx, "Start creating knowledge from file")
 
+	// [local-folder] 二开：绑定本地目录的知识库不接受直接上传，避免混入托管副本。
+	if err := s.rejectIfLocalFolderBound(ctx, kbID); err != nil {
+		return nil, err
+	}
+
 	// Use custom filename if provided, otherwise use original filename. Folder
 	// uploads pass a path-qualified name ("docs/spec/design.md"): the directory
 	// part becomes the knowledge's folder_path and only the base name is kept as
@@ -342,6 +347,11 @@ func (s *knowledgeService) createKnowledgeFromURL(ctx context.Context,
 	logger.Info(ctx, "Start creating knowledge from URL")
 	logger.Infof(ctx, "Knowledge base ID: %s, URL: %s", kbID, rawURL)
 
+	// [local-folder] 二开：绑定本地目录的知识库不接受 URL 导入，理由同上。
+	if err := s.rejectIfLocalFolderBound(ctx, kbID); err != nil {
+		return nil, err
+	}
+
 	// Route to file_url logic when the URL points to a downloadable file
 	if isFileURL(rawURL, fileName, fileType) {
 		return s.createKnowledgeFromFileURLWithReplacement(
@@ -555,6 +565,11 @@ func (s *knowledgeService) createKnowledgeFromFileURLWithReplacement(
 ) (*types.Knowledge, error) {
 	logger.Info(ctx, "Start creating knowledge from file URL")
 	logger.Infof(ctx, "Knowledge base ID: %s, file URL: %s", kbID, fileURL)
+
+	// [local-folder] 二开：绑定本地目录的知识库不接受文件 URL 导入，理由同上。
+	if err := s.rejectIfLocalFolderBound(ctx, kbID); err != nil {
+		return nil, err
+	}
 
 	// Get knowledge base configuration
 	kb, err := s.kbService.GetKnowledgeBaseByID(ctx, kbID)

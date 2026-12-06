@@ -181,6 +181,41 @@ func VerifyLocalFolderReference(ctx context.Context, datasourceID, kbID string, 
 	return nil
 }
 
+// [local-folder] 二开：上传闸门。一个知识库绑定本地目录数据源后，文档来源就只有
+// 这个目录，"直接上传"会让同一库里混入托管副本，两套删除/同步语义互相打架。
+// 由 container 在启动时注册；未注册时视为"未绑定"（fail-open），
+// 因为这只是产品约束，不是安全边界，测试环境不注册也应照常工作。
+var (
+	localFolderBindingChecker      atomic.Value // LocalFolderBindingChecker
+	ErrKnowledgeBaseHasLocalFolder = errors.New("knowledge base is bound to a local folder data source")
+)
+
+// LocalFolderBindingChecker reports whether a knowledge base already has a
+// local_folder data source.
+type LocalFolderBindingChecker func(ctx context.Context, kbID string) (bool, error)
+
+// RegisterLocalFolderBindingChecker installs the binding lookup used by the
+// upload gate. Tests may call it directly.
+func RegisterLocalFolderBindingChecker(checker LocalFolderBindingChecker) {
+	if checker == nil {
+		localFolderBindingChecker = atomic.Value{}
+		return
+	}
+	localFolderBindingChecker.Store(checker)
+}
+
+// KnowledgeBaseHasLocalFolder reports whether the knowledge base is bound to a
+// local folder data source. Unregistered checkers answer false.
+func KnowledgeBaseHasLocalFolder(ctx context.Context, kbID string) bool {
+	v := localFolderBindingChecker.Load()
+	checker, ok := v.(LocalFolderBindingChecker)
+	if v == nil || !ok || checker == nil {
+		return false
+	}
+	bound, err := checker(ctx, kbID)
+	return err == nil && bound
+}
+
 // localFolderFileService is a read-only FileService backed by files that stay
 // in the user's directory. Only GetFile is functional; every mutating method
 // fails so a bug elsewhere cannot destroy source files.

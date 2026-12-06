@@ -16,6 +16,17 @@ import (
 	"github.com/hibiken/asynq"
 )
 
+// [local-folder] 二开：直接上传前的闸门。
+// 绑定本地目录后，文档来源只有那个目录；再允许上传会让同一库里同时存在
+// "原地引用"和"托管副本"，删除与同步语义会互相矛盾。
+func (s *knowledgeService) rejectIfLocalFolderBound(ctx context.Context, kbID string) error {
+	if filesvc.KnowledgeBaseHasLocalFolder(ctx, kbID) {
+		return werrors.NewBadRequestError(
+			"该知识库已绑定本地目录数据源，文档随目录同步更新，不能直接上传文件；如需上传请先解绑本地目录")
+	}
+	return nil
+}
+
 // [local-folder] 二开文件（新增，不改官方函数）：
 // 登记"引用式"文档——文件留在用户目录，不复制、不改名、不改目录结构。
 // 与 CreateKnowledgeFromFile 的差别：这里不读字节、不调 SaveFile，file_path 写虚拟路径，

@@ -2159,6 +2159,24 @@ func registerLocalFolderRootResolver(dataSources interfaces.DataSourceRepository
 		}
 		return ds.KnowledgeBaseID, ds.TenantID, nil
 	})
+
+	// [local-folder] 二开：上传闸门。知识库一旦绑定本地目录数据源，
+	// 就直接上传会被拒绝，避免同一库里混入"托管副本"与"原地引用"两种文档。
+	file.RegisterLocalFolderBindingChecker(func(ctx context.Context, kbID string) (bool, error) {
+		if kbID == "" {
+			return false, nil
+		}
+		list, err := dataSources.FindByKnowledgeBase(ctx, kbID)
+		if err != nil {
+			return false, err
+		}
+		for _, ds := range list {
+			if ds.Type == types.ConnectorTypeLocalFolder {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
 }
 
 // initConnectorRegistry creates and populates the connector registry with all available connectors.
