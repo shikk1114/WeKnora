@@ -2165,66 +2165,8 @@ const drawerConfirmText = computed(() => {
     </section>
 
     <!-- Step 2: Select resources -->
-    <!-- 本地目录：与真实数据源向导保持一致的四步结构——
-         第 1 步填目录，第 2 步选范围并配置过滤规则，第 3 步设同步策略。
-         文件名、目录结构与磁盘上的完全一致，这里只决定"哪些文件进入知识库"。 -->
-    <section v-if="step === 2 && form.type === 'local_folder'" class="setting-drawer__section">
-      <h4 class="setting-drawer__section-title">{{ t('datasource.localFolder.rulesTitle') }}</h4>
-
-      <div class="form-item">
-        <label class="form-label">{{ t('datasource.localFolder.includeLabel') }}</label>
-        <p class="form-desc">{{ t('datasource.localFolder.includeHint') }}</p>
-        <div v-for="group in importTypeGroups" :key="group.key" class="lf-ext-group">
-          <div class="lf-ext-group__title">{{ t(`datasource.localFolder.group.${group.key}`) }}</div>
-          <div class="lf-ext-grid">
-            <t-checkbox
-              v-for="ext in group.extensions"
-              :key="ext"
-              :checked="includeExtensions.includes(ext)"
-              @change="toggleIncludeExt(ext, $event)"
-            >
-              {{ ext }}
-            </t-checkbox>
-          </div>
-        </div>
-      </div>
-
-      <div class="form-item">
-        <label class="form-label">{{ t('datasource.localFolder.excludeFoldersLabel') }}</label>
-        <t-input
-          v-model="form.config.settings.exclude_folders"
-          :placeholder="t('datasource.localFolder.excludeFoldersPlaceholder')"
-        />
-        <p class="form-desc">{{ t('datasource.localFolder.excludeFoldersHint') }}</p>
-      </div>
-
-      <div class="form-item">
-        <label class="form-label">{{ t('datasource.localFolder.excludeExtLabel') }}</label>
-        <t-input
-          v-model="form.config.settings.exclude_extensions"
-          :placeholder="t('datasource.localFolder.excludeExtPlaceholder')"
-        />
-      </div>
-
-      <div class="form-item">
-        <label class="form-label">{{ t('datasource.localFolder.excludePatternsLabel') }}</label>
-        <t-input
-          v-model="form.config.settings.exclude_patterns"
-          :placeholder="t('datasource.localFolder.excludePatternsPlaceholder')"
-        />
-        <p class="form-desc">{{ t('datasource.localFolder.excludePatternsHint') }}</p>
-      </div>
-
-      <div class="form-item">
-        <label class="form-label">{{ t('datasource.localFolder.maxSizeLabel') }}</label>
-        <t-input
-          v-model="form.config.settings.max_file_size_mb"
-          type="number"
-          :placeholder="t('datasource.localFolder.maxSizePlaceholder')"
-        />
-        <p class="form-desc">{{ t('datasource.localFolder.maxSizeHint') }}</p>
-      </div>
-    </section>
+    <!-- 本地目录：第 2 步先选子目录范围（资源树，未勾选=整个目录），
+         再配置过滤规则；顺序与原型一致（范围在上、规则在下）。 -->
 
     <section v-if="step === 2" class="setting-drawer__section ds-resource-section">
       <template v-if="isGitLabConnector(form.type)">
@@ -2248,7 +2190,7 @@ const drawerConfirmText = computed(() => {
       </template>
       <template v-else>
       <h4 class="setting-drawer__section-title">{{ t('datasource.step.resources') }}</h4>
-      <p class="ds-resource-hint">{{ t('datasource.resourceHint') }}</p>
+      <p class="ds-resource-hint">{{ form.type === 'local_folder' ? t('datasource.localFolder.treeHint') : t('datasource.resourceHint') }}</p>
 
       <!-- Drive (云盘) root input: shown alongside the tree (not as a switch).
            The user supplies a folder_token (or a Drive folder URL) and clicks
@@ -2465,6 +2407,69 @@ const drawerConfirmText = computed(() => {
         </div>
       </div>
       </template>
+    </section>
+
+    <!-- 本地目录：范围与排除规则（在资源树之后，顺序同原型） -->
+    <section
+      v-if="step === 2 && form.type === 'local_folder'"
+      class="setting-drawer__section"
+    >
+      <h4 class="setting-drawer__section-title">{{ t('datasource.localFolder.rulesTitle') }}</h4>
+      <p class="form-desc">{{ t('datasource.localFolder.scopeSummary') }}</p>
+
+      <div class="form-item">
+        <label class="form-label">{{ t('datasource.localFolder.includeLabel') }}</label>
+        <p class="form-desc">{{ t('datasource.localFolder.includeHint') }}</p>
+        <div v-for="group in importTypeGroups" :key="group.key" class="lf-ext-group">
+          <div class="lf-ext-group__title">{{ t(`datasource.localFolder.group.${group.key}`) }}</div>
+          <div class="lf-ext-grid">
+            <t-checkbox
+              v-for="ext in group.extensions"
+              :key="ext"
+              :checked="includeExtensions.includes(ext)"
+              @change="toggleIncludeExt(ext, $event)"
+            >
+              {{ ext }}
+            </t-checkbox>
+          </div>
+        </div>
+      </div>
+
+      <div class="form-item">
+        <label class="form-label">{{ t('datasource.localFolder.excludeFoldersLabel') }}</label>
+        <t-input
+          v-model="form.config.settings.exclude_folders"
+          :placeholder="t('datasource.localFolder.excludeFoldersPlaceholder')"
+        />
+        <p class="form-desc">{{ t('datasource.localFolder.excludeFoldersHint') }}</p>
+      </div>
+
+      <div class="form-item">
+        <label class="form-label">{{ t('datasource.localFolder.excludeExtLabel') }}</label>
+        <t-input
+          v-model="form.config.settings.exclude_extensions"
+          :placeholder="t('datasource.localFolder.excludeExtPlaceholder')"
+        />
+      </div>
+
+      <div class="form-item">
+        <label class="form-label">{{ t('datasource.localFolder.excludePatternsLabel') }}</label>
+        <t-input
+          v-model="form.config.settings.exclude_patterns"
+          :placeholder="t('datasource.localFolder.excludePatternsPlaceholder')"
+        />
+        <p class="form-desc">{{ t('datasource.localFolder.excludePatternsHint') }}</p>
+      </div>
+
+      <div class="form-item">
+        <label class="form-label">{{ t('datasource.localFolder.maxSizeLabel') }}</label>
+        <t-input
+          v-model="form.config.settings.max_file_size_mb"
+          type="number"
+          :placeholder="t('datasource.localFolder.maxSizePlaceholder')"
+        />
+        <p class="form-desc">{{ t('datasource.localFolder.maxSizeHint') }}</p>
+      </div>
     </section>
 
     <!-- Step 3: Sync strategy -->

@@ -841,6 +841,8 @@ export default {
       allowNetworkLabel: '允许网络路径',
       allowNetworkHint: '默认关闭。开启后可绑定 UNC 路径（\\\\服务器\\共享）；NAS 建议先映射为本地盘符再绑定。',
       rulesTitle: '范围与排除规则',
+      scopeSummary: '同步范围：上面不勾选任何子文件夹时，同步整个目录；勾选了子文件夹则只同步所选范围。',
+      treeHint: '目录树只用来缩小同步范围：一个都不勾 = 同步整个目录；勾选子文件夹 = 只同步所选范围（及其子目录）。',
       includeLabel: '允许的文件类型',
       includeHint: '不勾选表示全部可解析类型。系统无法解析的类型即使勾选也不会入库，会在同步日志里计入跳过。',
       group: {
@@ -861,7 +863,9 @@ export default {
       excludePatternsHint: '逗号分隔的通配符，匹配文件名。Office 临时锁文件（~$*）已内置忽略。',
       maxSizeLabel: '单文件大小上限（MB）',
       maxSizePlaceholder: '留空表示跟随系统上限',
-      maxSizeHint: '只能小于等于系统上传上限；超过该大小的文件会被跳过并计入同步日志。'
+      maxSizeHint: '只能小于等于系统上传上限；超过该大小的文件会被跳过并计入同步日志。',
+      unbind: '解绑',
+      unbindConfirm: '解绑后文档与索引保留、磁盘文件不动，可随时重新绑定该目录。确定解绑？'
     },
     connector: {
       feishu: '飞书',

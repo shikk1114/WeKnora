@@ -269,8 +269,8 @@ onBeforeUnmount(stopPolling)
                         class="ds-dropdown-delete-item"
                       >
                         <t-popconfirm
-                          :content="t('datasource.deleteConfirm')"
-                          :confirm-btn="{ content: t('datasource.delete'), theme: 'danger' }"
+                          :content="ds.type === 'local_folder' ? t('datasource.localFolder.unbindConfirm') : t('datasource.deleteConfirm')"
+                          :confirm-btn="{ content: ds.type === 'local_folder' ? t('datasource.localFolder.unbind') : t('datasource.delete'), theme: 'danger' }"
                           :cancel-btn="{ content: t('common.cancel') }"
                           placement="left"
                           attach="body"
@@ -278,7 +278,7 @@ onBeforeUnmount(stopPolling)
                         >
                           <span class="ds-dropdown-delete-trigger" @click.stop>
                             <t-icon name="delete" />
-                            <span>{{ t('datasource.delete') }}</span>
+                            <span>{{ ds.type === 'local_folder' ? t('datasource.localFolder.unbind') : t('datasource.delete') }}</span>
                           </span>
                         </t-popconfirm>
                       </t-dropdown-item>

@@ -515,6 +515,8 @@ export default {
       allowNetworkLabel: 'Allow network paths',
       allowNetworkHint: 'Off by default. Turning it on accepts UNC paths (\\\\server\\share); mapping the NAS to a drive letter is the safer choice.',
       rulesTitle: 'Scope and exclusions',
+      scopeSummary: 'Scope: leave every subfolder unchecked to sync the whole directory; check subfolders to sync only the selected scope.',
+      treeHint: 'The tree only narrows the sync scope: nothing checked = the whole directory; checked subfolders = only that scope (including children).',
       includeLabel: 'Allowed file types',
       includeHint: 'Nothing selected means every parseable type. Formats the parser cannot read are skipped even if selected, and are counted in the sync log.',
       group: {
@@ -535,7 +537,9 @@ export default {
       excludePatternsHint: 'Comma-separated globs matched against the file name. Office lock files (~$*) are always ignored.',
       maxSizeLabel: 'Max file size (MB)',
       maxSizePlaceholder: 'Empty = system limit',
-      maxSizeHint: 'Cannot exceed the system upload limit. Larger files are skipped and shown in the sync log.'
+      maxSizeHint: 'Cannot exceed the system upload limit. Larger files are skipped and shown in the sync log.',
+      unbind: 'Unbind',
+      unbindConfirm: 'Unbinding keeps the documents and index, leaves the files on disk untouched, and you can rebind this folder anytime. Unbind now?'
     },
     drive: {
       folderTokenLabel: 'Drive folder token',
