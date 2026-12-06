@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"mime/multipart"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/Tencent/WeKnora/internal/application/access"
 	apprepo "github.com/Tencent/WeKnora/internal/application/repository"
+	filesvc "github.com/Tencent/WeKnora/internal/application/service/file"
 	"github.com/Tencent/WeKnora/internal/datasource"
 	werrors "github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/logger"
@@ -1196,6 +1199,117 @@ func (s *DataSourceService) applyLocalFolderUpdate(
 	return true, nil
 }
 
+// localFolderRootPath 读取本地目录数据源的根目录（唯一来源：settings.root_path）。
+// 读取失败返回空串，调用方据此跳过"认领"，退化为普通新增。
+func localFolderRootPath(ds *types.DataSource) string {
+	if ds == nil {
+		return ""
+	}
+	cfg, err := ds.ParseConfig()
+	if err != nil || cfg == nil {
+		return ""
+	}
+	root, _ := cfg.Settings["root_path"].(string)
+	return strings.TrimSpace(root)
+}
+
+// sameLocalFolderRoot 判断两个根目录是否指向同一位置。
+// Windows 路径大小写不敏感，Linux 敏感，因此只在 Windows 上忽略大小写。
+func sameLocalFolderRoot(a, b string) bool {
+	a = filepath.Clean(strings.TrimSpace(a))
+	b = filepath.Clean(strings.TrimSpace(b))
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// adoptLocalFolderFile 处理"解绑后重新绑定同一目录"的场景。
+//
+// 背景：删除数据源只是软删 data_sources 那一行，文档行与切片按既定语义保留；
+// 而引用路径里带数据源 ID，新数据源再扫同一目录时去重键不命中，会重复登记一份。
+//
+// 认领条件（全部满足才接管，任一不满足就按新文件登记）：
+//  1. 同租户、同知识库内存在 external_id 相同的文档行（本地目录的 external_id 就是相对路径）；
+//  2. 该行是 localfolder:// 引用，且相对路径与本次扫描一致；
+//  3. 该行指向的旧数据源已经删除（仍存活的数据源不抢它的文档）；
+//  4. 旧行登记的 local_folder_root 与新数据源根目录相同（换绑另一份目录不认领）。
+//
+// 接管动作：只改"指向"和元数据，切片与向量沿用，随后重新解析一遍让正文跟上磁盘。
+func (s *DataSourceService) adoptLocalFolderFile(
+	ctx context.Context, ds *types.DataSource, item *types.FetchedItem, metadata map[string]string,
+) (bool, error) {
+	if s.knowledgeService == nil || ds == nil || item == nil {
+		return false, nil
+	}
+	repo := s.knowledgeService.GetRepository()
+	if repo == nil || item.LocalPath == "" || item.ExternalID == "" {
+		return false, nil
+	}
+	candidate, err := repo.FindByMetadataKey(
+		ctx, ds.TenantID, ds.KnowledgeBaseID, "external_id", item.ExternalID)
+	if err != nil {
+		return false, fmt.Errorf("look up adoptable local file: %w", err)
+	}
+	if candidate == nil || candidate.FilePath == "" {
+		return false, nil
+	}
+	oldDSID, oldRel, parseErr := filesvc.ParseLocalFolderPath(candidate.FilePath)
+	if parseErr != nil || oldDSID == ds.ID || oldRel != item.LocalPath {
+		return false, nil
+	}
+	// 旧数据源仍在：说明它不是"解绑遗留"，不接管。
+	if _, dsErr := s.dsRepo.FindByID(ctx, oldDSID); dsErr == nil {
+		return false, nil
+	} else if !errors.Is(dsErr, datasource.ErrDataSourceNotFound) {
+		return false, nil
+	}
+	newRoot := localFolderRootPath(ds)
+	oldMeta := map[string]interface{}{}
+	if len(candidate.Metadata) > 0 {
+		_ = json.Unmarshal(candidate.Metadata, &oldMeta)
+	}
+	oldRoot, _ := oldMeta[types.MetaKeyLocalFolderRoot].(string)
+	if newRoot == "" || oldRoot == "" || !sameLocalFolderRoot(oldRoot, newRoot) {
+		return false, nil
+	}
+
+	newPath, err := filesvc.BuildLocalFolderPath(ds.ID, oldRel)
+	if err != nil {
+		return false, fmt.Errorf("build adopted local path: %w", err)
+	}
+	merged := oldMeta
+	for k, v := range metadata {
+		merged[k] = v
+	}
+	wasMissing := merged[types.MetaKeyLocalFolderSourceMissing] != nil
+	delete(merged, types.MetaKeyLocalFolderSourceMissing)
+	raw, err := json.Marshal(merged)
+	if err != nil {
+		return false, fmt.Errorf("marshal adopted metadata: %w", err)
+	}
+	columns := map[string]interface{}{
+		"file_path":  newPath,
+		"file_hash":  calculateStr(newPath),
+		"file_size":  item.LocalSize,
+		"metadata":   types.JSON(raw),
+		"updated_at": time.Now(),
+	}
+	if wasMissing {
+		columns["enable_status"] = "enabled"
+	}
+	if err := repo.UpdateKnowledgeColumns(ctx, candidate.ID, columns); err != nil {
+		return false, fmt.Errorf("re-point adopted local file: %w", err)
+	}
+	if _, err := s.knowledgeService.ReparseKnowledge(ctx, candidate.ID, nil); err != nil {
+		return true, fmt.Errorf("reparse adopted local file: %w", err)
+	}
+	logger.Infof(ctx,
+		"[local-folder] adopted orphan knowledge %s: %s -> datasource %s (root=%s)",
+		candidate.ID, candidate.FilePath, ds.ID, newRoot)
+	return true, nil
+}
+
 // disableMissingLocalFolderFile 处理"扫描发现源文件不在了"的引用式文档。
 // 找不到对应文档说明它从未登记成功，计入跳过即可。
 func (s *DataSourceService) disableMissingLocalFolderFile(
@@ -2004,6 +2118,12 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 		"source_resource_id": item.SourceResourceID,
 		"datasource_id":      ds.ID,
 	}
+	// [local-folder] 二开：记下登记时的根目录，供"解绑后重新绑定同一目录"认领遗留文档。
+	if item.LocalPath != "" {
+		if root := localFolderRootPath(ds); root != "" {
+			metadata[types.MetaKeyLocalFolderRoot] = root
+		}
+	}
 	// The source system's own last-modified time, when the connector supplied
 	// one. The knowledge row's UpdatedAt moves on every re-parse, so this is
 	// the only record of how old the document itself is.
@@ -2080,6 +2200,15 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 	// read-only reference instead of copying the file into storage, so the
 	// document tracks the original file in place (same name, same location).
 	if item.LocalPath != "" {
+		// [local-folder] 二开：先尝试"认领"被解绑数据源留下的同路径文档行。
+		// 解绑默认保留索引，重新绑定同一目录时若直接登记会再插一份，列表与统计翻倍，
+		// 旧行还会因为指向已删数据源而打不开。认领把旧行改指向新数据源，按更新处理。
+		if adopted, adoptErr := s.adoptLocalFolderFile(ctx, ds, item, metadata); adoptErr != nil {
+			return false, adoptErr
+		} else if adopted {
+			s.sweepStaleSubtree(ctx, ds, item)
+			return true, nil
+		}
 		ref := types.ExternalFileRef{
 			DataSourceID: ds.ID,
 			RelPath:      item.LocalPath,

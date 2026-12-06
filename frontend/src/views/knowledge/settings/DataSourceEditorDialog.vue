@@ -669,6 +669,13 @@ interface ConnectorDef {
 
 const connectorDefs = computed<ConnectorDef[]>(() => [
   {
+    // [local-folder] 二开：第 20 个连接器。绑定本机目录，无账号授权，
+    // 因此不需要文档链接、权限清单与凭据字段；路径与范围在 step1/step3 单独渲染。
+    type: 'local_folder', available: true,
+    docUrl: '', permissionDocUrl: '', permissionPageUrl: '', requiredPermissions: [],
+    fields: [],
+  },
+  {
     type: 'feishu',
     available: true,
     docUrl: 'https://open.feishu.cn/app',
@@ -1039,6 +1046,11 @@ function selectType(def: ConnectorDef) {
       ...(form.value.config.settings || {}),
       root_path: form.value.config.settings?.root_path || '',
       allow_network_path: form.value.config.settings?.allow_network_path ?? false,
+    }
+    // 只读引用模式下"同步删除"意味着源端删了就把库内条目也删掉，风险高于云端托管。
+    // 官方默认是 true（沿用云端连接器的习惯），这里对本地目录默认关闭，用户可在本步手动打开。
+    if (!isEdit.value) {
+      form.value.sync_deletions = false
     }
   }
   // A new Yuque source opts into the book's folder hierarchy. Only on create:
@@ -1772,7 +1784,7 @@ const drawerConfirmText = computed(() => {
     v-model:visible="visible"
     :title="drawerTitle"
     :description="drawerDescription"
-    :class="[form.type ? `datasource-editor-drawer datasource-editor-drawer--${form.type}` : 'datasource-editor-drawer', { 'ds-fixed-step': step === 2 && !isGitLabConnector(form.type) }]"
+    :class="[form.type ? `datasource-editor-drawer datasource-editor-drawer--${form.type}` : 'datasource-editor-drawer', { 'ds-fixed-step': step === 2 && !isGitLabConnector(form.type) && form.type !== 'local_folder', 'ds-scroll-step': step === 2 && form.type === 'local_folder' }]"
     :hide-footer="step === 0"
     :confirm-text="drawerConfirmText"
     :confirm-loading="submitting || (step === 1 && testing)"
@@ -3554,7 +3566,6 @@ const drawerConfirmText = computed(() => {
     flex-direction: column;
     overflow: hidden;
   }
-
   .setting-drawer__body {
     flex: 1;
     min-height: 0;
@@ -3584,6 +3595,15 @@ const drawerConfirmText = computed(() => {
     flex: 1;
     min-height: 0;
     max-height: none;
+  }
+}
+
+/* 本地目录的「选择范围」：不套上面的固定布局。
+   范围与排除规则 + 目录树一起顺排，整页可滚动——规则区不会被资源区挤掉。
+   TDesign 抽屉默认就滚动，这里显式写一遍，避免主题差异导致滚不动。 */
+.ds-scroll-step {
+  .t-drawer__body {
+    overflow-y: auto;
   }
 }
 </style>

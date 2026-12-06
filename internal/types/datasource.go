@@ -501,6 +501,11 @@ const MetaKeySelectedResourceDeleted = "selected_resource_deleted"
 // 只有带这个标记的文档，才会在源文件回到原路径时被同步自动恢复。
 const MetaKeyLocalFolderSourceMissing = "local_folder_source_missing"
 
+// [local-folder] 二开：登记引用时把数据源的根目录一起写进文档 metadata。
+// 解绑后重新绑定同一目录时，只有根目录一致才"认领"遗留文档行（改指向、不新增），
+// 换绑到另一份同名目录时按新文件处理，避免把旧文档偷偷指向别处的同名文件。
+const MetaKeyLocalFolderRoot = "local_folder_root"
+
 // SyncDeletedItem records one document or selected resource deleted in the
 // external source system, surfaced in the sync-log drawer and resource picker.
 type SyncDeletedItem struct {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/application/repository"
 	"github.com/Tencent/WeKnora/internal/application/service"
 	"github.com/Tencent/WeKnora/internal/config"
+	"github.com/Tencent/WeKnora/internal/datasource"
 	"github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/filetransport"
 	"github.com/Tencent/WeKnora/internal/logger"
@@ -2058,6 +2060,20 @@ func (h *KnowledgeHandler) ClearKnowledgeBaseContents(c *gin.Context) {
 // @Security     Bearer
 // @Security     ApiKeyAuth
 // @Router       /knowledge/{id}/download [get]
+// knowledgeFileError 把"取原文失败"翻译成用户能理解的响应。
+// [local-folder] 二开：本地目录被解绑后，保留下来的文档行指向一个已软删的数据源，
+// 以前会直接冒成 500；这里改成 403（可恢复）与 404（源文件真的没了）两种明确答复。
+func knowledgeFileError(err error) *errors.AppError {
+	switch {
+	case goerrors.Is(err, datasource.ErrDataSourceNotFound):
+		return errors.NewForbiddenError("该文档的原文件位于已解绑的本地目录，重新绑定该目录后即可继续访问")
+	case goerrors.Is(err, os.ErrNotExist):
+		return errors.NewNotFoundError("原文件已被移动或删除，请检查本地目录后重新同步")
+	default:
+		return errors.NewInternalServerError("Failed to retrieve file").WithDetails(err.Error())
+	}
+}
+
 func (h *KnowledgeHandler) DownloadKnowledgeFile(c *gin.Context) {
 	ctx := c.Request.Context()
 
@@ -2083,7 +2099,7 @@ func (h *KnowledgeHandler) DownloadKnowledgeFile(c *gin.Context) {
 	file, filename, err := h.kgService.GetKnowledgeFile(effCtx, id)
 	if err != nil {
 		logger.ErrorWithFields(ctx, err, nil)
-		c.Error(errors.NewInternalServerError("Failed to retrieve file").WithDetails(err.Error()))
+		c.Error(knowledgeFileError(err))
 		return
 	}
 	c.Header("Content-Description", "File Transfer")
@@ -2126,7 +2142,7 @@ func (h *KnowledgeHandler) PreviewKnowledgeFile(c *gin.Context) {
 	file, filename, err := h.kgService.GetKnowledgeFile(effCtx, id)
 	if err != nil {
 		logger.ErrorWithFields(ctx, err, nil)
-		c.Error(errors.NewInternalServerError("Failed to retrieve file").WithDetails(err.Error()))
+		c.Error(knowledgeFileError(err))
 		return
 	}
 	if err := filetransport.Serve(c.Writer, c.Request, file, filetransport.Options{
