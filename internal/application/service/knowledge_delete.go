@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	filesvc "github.com/Tencent/WeKnora/internal/application/service/file"
 	"github.com/Tencent/WeKnora/internal/application/service/retriever"
 	apperrors "github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/logger"
@@ -15,6 +16,13 @@ import (
 	"github.com/hibiken/asynq"
 	"golang.org/x/sync/errgroup"
 )
+
+// [local-folder] 二开：统一的物理删除闸门，本地目录引用一律判为"不可删"。
+// shouldDeletePhysicalFile keeps the historical name used across the delete
+// paths; the rule lives in the file package so it stays unit-tested there.
+func shouldDeletePhysicalFile(filePath string) bool {
+	return filesvc.ShouldDeletePhysicalFile(filePath)
+}
 
 // collectImageURLs extracts unique provider:// image URLs from image_info JSON strings.
 func collectImageURLs(ctx context.Context, imageInfos []string) []string {
@@ -627,7 +635,9 @@ func (s *knowledgeService) executeKnowledgeDelete(plan *knowledgeDeletePlan, sin
 
 	storageAdjust := int64(0)
 	for _, knowledge := range knowledgeList {
-		if knowledge.FilePath != "" {
+		// [local-folder] 二开：只有 WeKnora 自己保存的文件才删；localfolder:// 指向用户原文件，必须跳过。
+		// Local-folder references point at user-owned files: never delete them.
+		if shouldDeletePhysicalFile(knowledge.FilePath) {
 			fSvc := kbFileServices[knowledge.KnowledgeBaseID]
 			if err := fSvc.DeleteFile(ctx, knowledge.FilePath); err != nil {
 				logger.GetLogger(ctx).WithField("error", err).Errorf("DeleteKnowledge delete file failed")

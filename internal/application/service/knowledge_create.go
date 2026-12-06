@@ -218,9 +218,12 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 	if err := s.persistKnowledgeForCreation(ctx, knowledge, replacement); err != nil {
 		logger.Errorf(ctx, "Failed to create knowledge record, ID: %s, error: %v", knowledge.ID, err)
 		if replacement == nil || !replacement.keepFile {
-			if deleteErr := fileSvc.DeleteFile(context.WithoutCancel(ctx), filePath); deleteErr != nil {
-				logger.Errorf(ctx, "Failed to delete saved file after knowledge creation failed, path: %s, error: %v",
-					filePath, deleteErr)
+			// [local-folder] 二开：创建失败回滚时只删自己刚存的副本，绝不删用户原文件。
+			if shouldDeletePhysicalFile(filePath) {
+				if deleteErr := fileSvc.DeleteFile(context.WithoutCancel(ctx), filePath); deleteErr != nil {
+					logger.Errorf(ctx, "Failed to delete saved file after knowledge creation failed, path: %s, error: %v",
+						filePath, deleteErr)
+				}
 			}
 		}
 		return nil, err

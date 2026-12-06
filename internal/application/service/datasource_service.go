@@ -1911,6 +1911,37 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 		}
 	}
 
+	// [local-folder] 二开新增分支：本地目录文件不读进内存、不复制入库，只登记只读引用。
+	// 该分支仅当连接器设置了 LocalPath 时进入，官方 19 个连接器都不会设置，故对原行为零影响。
+	//
+	// Case 0: the bytes stay on the user's disk (local_folder). Register a
+	// read-only reference instead of copying the file into storage, so the
+	// document tracks the original file in place (same name, same location).
+	if item.LocalPath != "" {
+		ref := types.ExternalFileRef{
+			DataSourceID: ds.ID,
+			RelPath:      item.LocalPath,
+			FileName:     item.FileName,
+			Size:         item.LocalSize,
+			ModTime:      item.LocalModTime,
+		}
+		if idx := strings.LastIndex(item.LocalPath, "/"); idx > 0 {
+			ref.FolderPath = item.LocalPath[:idx]
+		}
+		_, err := s.knowledgeService.RegisterExternalFile(
+			ctx, ds.KnowledgeBaseID, ref, metadata, tagIDs, channel)
+		if err != nil {
+			// A file that is already registered under this data source is not an
+			// error: the sync reports it as unchanged instead of failing the round.
+			var dupErr *types.DuplicateKnowledgeError
+			if errors.As(err, &dupErr) {
+				return false, nil
+			}
+			return false, err
+		}
+		return false, nil
+	}
+
 	// Case 1: content already fetched → build a FileHeader from bytes and call CreateKnowledgeFromFile
 	if len(item.Content) > 0 {
 		// Images ride inline as base64 data URIs; ProcessDocument's image

@@ -389,6 +389,13 @@ func (s *knowledgeService) resolveFileService(ctx context.Context, kb *types.Kno
 // the provider inferred from the file path. This protects historical data when
 // tenant/KB config changes but files were stored under the old provider.
 func (s *knowledgeService) resolveFileServiceForPath(ctx context.Context, kb *types.KnowledgeBase, filePath string) interfaces.FileService {
+	// [local-folder] 二开：localfolder:// 是"引用用户磁盘上的原文件"，只读解析，绝不落到任何存储后端。
+	// Local-folder references are read-only and belong to the user's own
+	// directory: they never resolve to a storage backend.
+	if filesvc.IsLocalFolderPath(filePath) {
+		return filesvc.NewLocalFolderFileService()
+	}
+
 	// A resource:// reference belongs to the tenant that registered it. Shared
 	// KB requests use the viewer's effective tenant in ctx, which can otherwise
 	// select the wrong storage backend and pass the resource URL to local disk.

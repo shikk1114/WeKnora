@@ -15,6 +15,11 @@ import (
 // ErrDataSourceSettingsConflict means the saved connector changed during a selection update.
 var ErrDataSourceSettingsConflict = errors.New("data source configuration changed; reload before retrying")
 
+// [local-folder] 二开：配置里缺 root_path 时返回该错误，读取端据此报"数据源未绑定目录"。
+// ErrLocalFolderRootMissing means a local_folder data source has no usable
+// root_path in its settings, so its references cannot be resolved to disk.
+var ErrLocalFolderRootMissing = errors.New("local_folder data source has no root_path configured")
+
 // Data source types and constants
 const (
 	// Connector types
@@ -44,6 +49,13 @@ const (
 	ConnectorTypeIMA         = "ima"
 	ConnectorTypeSeafile     = "seafile"
 	ConnectorTypeNextcloud   = "nextcloud"
+	// [local-folder] 二开：本地目录数据源类型。复用官方连接器框架（调度/日志/冲突策略/状态机），
+	// 不新增任何数据表。
+	// ConnectorTypeLocalFolder syncs a directory the user already keeps on this
+	// machine. Items are ingested by reference: the file stays where it is (no
+	// copy, no rename, no directory restructuring) and the knowledge row holds a
+	// read-only "localfolder://" path instead of a stored copy.
+	ConnectorTypeLocalFolder = "local_folder"
 
 	// Sync modes
 	SyncModeIncremental = "incremental"
@@ -382,6 +394,35 @@ type FetchedItem struct {
 	// nil and empty are equivalent here; the omitempty tag is for API/debug
 	// exposure only and must not be relied on to distinguish "unset" from "empty".
 	SubtreeKeep []string `json:"subtree_keep,omitempty"`
+
+	// [local-folder] 二开：以下三个字段是"引用式条目"的载体；官方连接器不填，
+	// 因此对既有 FetchedItem 序列化与消费链路无影响（omitempty）。
+	// LocalPath marks an item whose bytes stay on the user's disk instead of
+	// travelling through Content or URL. It is the cleaned, '/'-separated path
+	// relative to the data source root (ConnectorTypeLocalFolder). Content must
+	// be empty: ingestion registers a read-only reference and never copies,
+	// renames or restructures the file.
+	LocalPath string `json:"local_path,omitempty"`
+
+	// LocalSize and LocalModTime describe the referenced file. Size fills the
+	// knowledge row and quota accounting; ModTime drives incremental sync and
+	// "changed on disk" detection.
+	LocalSize    int64     `json:"local_size,omitempty"`
+	LocalModTime time.Time `json:"local_mod_time,omitempty"`
+}
+
+// [local-folder] 二开：登记引用式文件时的入参，只描述"哪个数据源下的哪个相对路径"。
+// ExternalFileRef describes one file that is referenced in place instead of
+// being ingested as a copy. RelPath is always '/'-separated and relative to the
+// bound data source root; FileName is the display name (base name), FolderPath
+// the knowledge-side folder used for the UI tree.
+type ExternalFileRef struct {
+	DataSourceID string
+	RelPath      string
+	FileName     string
+	FolderPath   string
+	Size         int64
+	ModTime      time.Time
 }
 
 // SubtreeChildID builds the external_id of a sub-item fanned out from a parent

@@ -198,7 +198,8 @@ func (s *knowledgeService) ReplaceKnowledgeFile(ctx context.Context,
 		return nil, err
 	}
 
-	if existing.FilePath != newPath {
+	// [local-folder] 二开：替换文档时只回收旧的自存文件，本地目录引用不动。
+	if existing.FilePath != newPath && shouldDeletePhysicalFile(existing.FilePath) {
 		oldFileSvc := s.resolveFileServiceForPath(cleanupCtx, kb, existing.FilePath)
 		if err := oldFileSvc.DeleteFile(cleanupCtx, existing.FilePath); err != nil {
 			logger.Warnf(ctx, "Failed to delete replaced file %s of knowledge %s: %v",
@@ -229,6 +230,10 @@ func (s *knowledgeService) discardReplacementFile(ctx context.Context, fileSvc i
 	if err != nil || (current != nil && current.FilePath == filePath) {
 		logger.Warnf(ctx, "Keeping replacement file %s: knowledge %s may still reference it (lookup error: %v)",
 			filePath, knowledgeID, err)
+		return
+	}
+	// [local-folder] 二开：丢弃替换件时同样不碰用户原文件。
+	if !shouldDeletePhysicalFile(filePath) {
 		return
 	}
 	if err := fileSvc.DeleteFile(ctx, filePath); err != nil {

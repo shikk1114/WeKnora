@@ -560,6 +560,8 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(datasource.NewScheduler))
 	must(container.Provide(service.NewDataSourceService))
 	must(container.Invoke(startDataSourceScheduler))
+	// [local-folder] 二开：给只读文件服务接上"数据源ID → 磁盘根目录"的解析函数。
+	must(container.Invoke(registerLocalFolderRootResolver))
 	logger.Debugf(ctx, "[Container] Data source sync framework registered")
 	must(container.Invoke(startAuditLogRetention))
 	logger.Debugf(ctx, "[Container] Audit log retention runner registered")
@@ -2101,6 +2103,41 @@ func registerIMService(imService *imPkg.Service, cleaner interfaces.ResourceClea
 	cleaner.RegisterWithName("IMService", func() error {
 		imService.Stop()
 		return nil
+	})
+}
+
+// [local-folder] 二开：根目录只从 data_sources.config.settings.root_path 读取，
+// 不在别处复制一份，避免两处配置漂移。
+//
+// registerLocalFolderRootResolver teaches the read-only local-folder file
+// service where a local_folder data source's files live. The root path is read
+// from that data source's own settings, so no second copy of it exists anywhere.
+//
+// Without this registration every "localfolder://" read fails closed with
+// ErrReadOnlyStorage, which is the safe-but-useless state: documents would be
+// listed and never parse.
+func registerLocalFolderRootResolver(dataSources interfaces.DataSourceRepository) {
+	file.RegisterLocalFolderRootResolver(func(ctx context.Context, dataSourceID string) (string, error) {
+		ds, err := dataSources.FindByID(ctx, dataSourceID)
+		if err != nil {
+			return "", fmt.Errorf("localfolder: load data source %s: %w", dataSourceID, err)
+		}
+		if ds == nil || ds.Type != types.ConnectorTypeLocalFolder {
+			return "", fmt.Errorf("localfolder: data source %s is not a local folder", dataSourceID)
+		}
+		cfg, err := ds.ParseConfig()
+		if err != nil {
+			return "", fmt.Errorf("localfolder: parse config of %s: %w", dataSourceID, err)
+		}
+		if cfg == nil {
+			return "", types.ErrLocalFolderRootMissing
+		}
+		root, _ := cfg.Settings["root_path"].(string)
+		root = strings.TrimSpace(root)
+		if root == "" {
+			return "", types.ErrLocalFolderRootMissing
+		}
+		return root, nil
 	})
 }
 

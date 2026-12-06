@@ -1225,7 +1225,8 @@ func (s *knowledgeBaseService) ProcessKBDelete(ctx context.Context, t *asynq.Tas
 		logger.Infof(ctx, "Deleting physical files and extracted images")
 		storageAdjust := int64(0)
 		for _, knowledge := range knowledgeList {
-			if knowledge.FilePath != "" {
+			// [local-folder] 二开：删知识库同样过闸门，避免连带删除用户磁盘上的原文件。
+			if shouldDeletePhysicalFile(knowledge.FilePath) {
 				if err := s.fileSvc.DeleteFile(ctx, knowledge.FilePath); err != nil {
 					logger.Warnf(ctx, "Failed to delete file %s: %v", knowledge.FilePath, err)
 				}

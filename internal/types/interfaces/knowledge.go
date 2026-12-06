@@ -16,6 +16,16 @@ type KnowledgeService interface {
 	ReplaceKnowledgeFromDataSource(ctx context.Context, knowledgeID string, item *types.FetchedItem,
 		metadata map[string]string, tagIDs []string, channel string) (*types.Knowledge, error)
 
+	// [local-folder] 二开：新增方法而非改造 CreateKnowledgeFromFile——后者必须持有
+	// multipart.FileHeader（要把整份文件读进内存才能算哈希），本地目录不能走那条路。
+	//
+	// RegisterExternalFile records a knowledge entry for a file that stays in the
+	// user's own directory (a local_folder data source). Nothing is copied or
+	// renamed: file_path becomes a read-only "localfolder://" reference resolved
+	// at read time, and parsing is enqueued like any other file import.
+	RegisterExternalFile(ctx context.Context, kbID string, ref types.ExternalFileRef,
+		metadata map[string]string, tagIDs []string, channel string) (*types.Knowledge, error)
+
 	// CreateKnowledgeFromFile creates knowledge from a file.
 	// channel identifies the ingestion channel (e.g. "web", "api", "wechat"); empty defaults to "web".
 	CreateKnowledgeFromFile(
