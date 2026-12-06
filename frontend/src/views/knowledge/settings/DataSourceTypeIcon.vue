@@ -31,6 +31,9 @@ function fallbackText(type: string) {
       return 'Y'
     case 'ima':
       return 'I'
+    case 'local_folder':
+      // 本地目录没有品牌图标，用文件夹符号占位，避免与 Lark 的 "L" 混淆。
+      return '⌂'
     default:
       return type.slice(0, 1).toUpperCase() || '?'
   }

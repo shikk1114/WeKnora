@@ -487,7 +487,8 @@ export default {
       ima: 'Tencent IMA',
       gitlab: 'GitLab',
       nextcloud: 'Nextcloud',
-      seafile: 'Seafile'
+      seafile: 'Seafile',
+      local_folder: 'Local Folder'
     },
     connectorDesc: {
       feishu: 'Sync documents, spreadsheets and files from Feishu Wiki',
@@ -502,7 +503,39 @@ export default {
       ima: 'Sync documents, notes and files from Tencent IMA knowledge bases (AI sessions and video parses are not supported)',
       gitlab: 'Sync files from GitLab projects',
       nextcloud: 'Sync folders and files from Nextcloud over WebDAV',
-      seafile: 'Sync folders and files from Seafile libraries'
+      seafile: 'Sync folders and files from Seafile libraries',
+      local_folder: 'Reference a folder on this machine in place — no copy, no rename, no restructuring'
+    },
+    localFolder: {
+      pathTitle: 'Local folder',
+      pathLabel: 'Folder path',
+      pathPlaceholder: 'e.g. D:\\Documents\\Product',
+      pathHint: 'An absolute path on this machine. The folder you bind is the document source of this knowledge base; whole drives and the home directory are not allowed.',
+      inPlaceHint: 'Files are not copied, renamed or moved. WeKnora reads them where they are; changes on disk are picked up by the next sync.',
+      allowNetworkLabel: 'Allow network paths',
+      allowNetworkHint: 'Off by default. Turning it on accepts UNC paths (\\\\server\\share); mapping the NAS to a drive letter is the safer choice.',
+      rulesTitle: 'Scope and exclusions',
+      includeLabel: 'Allowed file types',
+      includeHint: 'Nothing selected means every parseable type. Formats the parser cannot read are skipped even if selected, and are counted in the sync log.',
+      group: {
+        document: 'Documents',
+        slides: 'Slides',
+        sheet: 'Spreadsheets',
+        image: 'Images',
+        audio: 'Audio',
+        data: 'Data / config'
+      },
+      excludeFoldersLabel: 'Excluded folders',
+      excludeFoldersPlaceholder: '.git, node_modules, drafts',
+      excludeFoldersHint: 'Names or relative paths, comma separated. .git, .svn, node_modules, __pycache__ and similar are always ignored.',
+      excludeExtLabel: 'Excluded extensions',
+      excludeExtPlaceholder: 'tmp, bak',
+      excludePatternsLabel: 'Excluded file patterns',
+      excludePatternsPlaceholder: '~$*, *.draft.*',
+      excludePatternsHint: 'Comma-separated globs matched against the file name. Office lock files (~$*) are always ignored.',
+      maxSizeLabel: 'Max file size (MB)',
+      maxSizePlaceholder: 'Empty = system limit',
+      maxSizeHint: 'Cannot exceed the system upload limit. Larger files are skipped and shown in the sync log.'
     },
     drive: {
       folderTokenLabel: 'Drive folder token',

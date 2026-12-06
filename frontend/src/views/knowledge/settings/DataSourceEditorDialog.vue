@@ -20,6 +20,7 @@ import {
 import SettingDrawer from '@/components/settings/SettingDrawer.vue'
 import DataSourceTypeIcon from './DataSourceTypeIcon.vue'
 import { getDatasourceIconUrl } from './datasourceIcons'
+import { IMPORT_FILE_TYPE_GROUPS } from '@/constants/importFileTypes'
 
 const props = defineProps<{
   kbId: string
@@ -154,6 +155,30 @@ function addRssAuthHeader() {
 
 function removeRssAuthHeader(idx: number) {
   rssAuthHeaders.value.splice(idx, 1)
+}
+
+// --- 本地目录（[local-folder] 二开）---
+// 允许的文件类型：空 = 全部可解析类型（与后端 includes() 的语义一致）。
+// 勾选结果写 settings.include_extensions，后端接受数组或逗号分隔字符串。
+const importTypeGroups = IMPORT_FILE_TYPE_GROUPS
+
+const includeExtensions = computed<string[]>(() => {
+  const raw = form.value.config.settings?.include_extensions
+  if (Array.isArray(raw)) return raw as string[]
+  if (typeof raw === 'string') {
+    return raw
+      .split(',')
+      .map(v => v.trim())
+      .filter(Boolean)
+  }
+  return []
+})
+
+function toggleIncludeExt(ext: string, checked: boolean) {
+  const current = new Set(includeExtensions.value)
+  if (checked) current.add(ext)
+  else current.delete(ext)
+  form.value.config.settings.include_extensions = Array.from(current)
 }
 
 function needsConnectionTest(): boolean {
@@ -1007,6 +1032,15 @@ function selectType(def: ConnectorDef) {
   if (def.type === 'confluence') {
     form.value.config.settings = { ...form.value.config.settings, edition: 'server' }
   }
+  // 本地目录：清空凭据，目录路径与过滤规则都放在 settings 里。
+  if (def.type === 'local_folder') {
+    form.value.config.credentials = {}
+    form.value.config.settings = {
+      ...(form.value.config.settings || {}),
+      root_path: form.value.config.settings?.root_path || '',
+      allow_network_path: form.value.config.settings?.allow_network_path ?? false,
+    }
+  }
   // A new Yuque source opts into the book's folder hierarchy. Only on create:
   // an existing source keeps what it was built with, so the "folder layout is
   // owned by the connector" caveat never applies to sources that predate it.
@@ -1047,6 +1081,14 @@ async function testConnection() {
         knowledge_base_id: props.kbId,
       } as any)
       await validateConnection(tempDsId.value)
+    } else if (form.value.type === 'local_folder') {
+      // 本地目录没有账号密码可测：落一个暂停的草稿数据源，用它的连接校验
+      // 确认"目录存在、是文件夹、可读"。校验失败时草稿留在暂停态，不进入同步。
+      const dsId = await ensureTempDataSource()
+      if (!dsId) {
+        throw new Error(t('datasource.localFolder.pathLabel'))
+      }
+      await validateConnection(dsId)
     } else {
       const creds = { ...form.value.config.credentials }
       if (form.value.type === 'rss') {
@@ -1393,6 +1435,17 @@ function validateRssFeedUrls(): boolean {
 function validateStep1Fields(): boolean {
   syncRssAuthHeadersToCredentials()
   if (!validateRssFeedUrls()) return false
+
+  // 本地目录没有凭据可填，唯一必填项是目录路径。
+  if (form.value.type === 'local_folder') {
+    const root = String(form.value.config.settings?.root_path || '').trim()
+    if (!root) {
+      MessagePlugin.warning(`${t('datasource.localFolder.pathLabel')} ${t('datasource.isRequired')}`)
+      return false
+    }
+    return true
+  }
+
   if (isEdit.value && credentialsConfigured.value && !replaceCredentialsMode.value) {
     return true
   }
@@ -1913,7 +1966,34 @@ const drawerConfirmText = computed(() => {
         </div>
       </section>
 
-      <section class="setting-drawer__section">
+      <section v-if="form.type === 'local_folder'" class="setting-drawer__section">
+        <h4 class="setting-drawer__section-title">{{ t('datasource.localFolder.pathTitle') }}</h4>
+
+        <div class="inline-alert">
+          <t-icon name="info-circle-filled" class="inline-alert__icon" />
+          <span class="inline-alert__text">{{ t('datasource.localFolder.inPlaceHint') }}</span>
+        </div>
+
+        <div class="form-item">
+          <label class="form-label required">{{ t('datasource.localFolder.pathLabel') }}</label>
+          <t-input
+            v-model="form.config.settings.root_path"
+            :placeholder="t('datasource.localFolder.pathPlaceholder')"
+          />
+          <p class="form-desc">{{ t('datasource.localFolder.pathHint') }}</p>
+        </div>
+
+        <div class="form-item">
+          <label class="form-label">{{ t('datasource.localFolder.allowNetworkLabel') }}</label>
+          <t-switch v-model="form.config.settings.allow_network_path" />
+          <p class="form-desc">{{ t('datasource.localFolder.allowNetworkHint') }}</p>
+        </div>
+      </section>
+
+      <section
+        v-if="form.type !== 'local_folder'"
+        class="setting-drawer__section"
+      >
         <h4 class="setting-drawer__section-title">{{ t('datasource.credentialsLabel') }}</h4>
 
         <div v-if="isEdit && credentialsConfigured && !replaceCredentialsMode" class="form-item">
@@ -2073,6 +2153,67 @@ const drawerConfirmText = computed(() => {
     </section>
 
     <!-- Step 2: Select resources -->
+    <!-- 本地目录：与真实数据源向导保持一致的四步结构——
+         第 1 步填目录，第 2 步选范围并配置过滤规则，第 3 步设同步策略。
+         文件名、目录结构与磁盘上的完全一致，这里只决定"哪些文件进入知识库"。 -->
+    <section v-if="step === 2 && form.type === 'local_folder'" class="setting-drawer__section">
+      <h4 class="setting-drawer__section-title">{{ t('datasource.localFolder.rulesTitle') }}</h4>
+
+      <div class="form-item">
+        <label class="form-label">{{ t('datasource.localFolder.includeLabel') }}</label>
+        <p class="form-desc">{{ t('datasource.localFolder.includeHint') }}</p>
+        <div v-for="group in importTypeGroups" :key="group.key" class="lf-ext-group">
+          <div class="lf-ext-group__title">{{ t(`datasource.localFolder.group.${group.key}`) }}</div>
+          <div class="lf-ext-grid">
+            <t-checkbox
+              v-for="ext in group.extensions"
+              :key="ext"
+              :checked="includeExtensions.includes(ext)"
+              @change="toggleIncludeExt(ext, $event)"
+            >
+              {{ ext }}
+            </t-checkbox>
+          </div>
+        </div>
+      </div>
+
+      <div class="form-item">
+        <label class="form-label">{{ t('datasource.localFolder.excludeFoldersLabel') }}</label>
+        <t-input
+          v-model="form.config.settings.exclude_folders"
+          :placeholder="t('datasource.localFolder.excludeFoldersPlaceholder')"
+        />
+        <p class="form-desc">{{ t('datasource.localFolder.excludeFoldersHint') }}</p>
+      </div>
+
+      <div class="form-item">
+        <label class="form-label">{{ t('datasource.localFolder.excludeExtLabel') }}</label>
+        <t-input
+          v-model="form.config.settings.exclude_extensions"
+          :placeholder="t('datasource.localFolder.excludeExtPlaceholder')"
+        />
+      </div>
+
+      <div class="form-item">
+        <label class="form-label">{{ t('datasource.localFolder.excludePatternsLabel') }}</label>
+        <t-input
+          v-model="form.config.settings.exclude_patterns"
+          :placeholder="t('datasource.localFolder.excludePatternsPlaceholder')"
+        />
+        <p class="form-desc">{{ t('datasource.localFolder.excludePatternsHint') }}</p>
+      </div>
+
+      <div class="form-item">
+        <label class="form-label">{{ t('datasource.localFolder.maxSizeLabel') }}</label>
+        <t-input
+          v-model="form.config.settings.max_file_size_mb"
+          type="number"
+          :placeholder="t('datasource.localFolder.maxSizePlaceholder')"
+        />
+        <p class="form-desc">{{ t('datasource.localFolder.maxSizeHint') }}</p>
+      </div>
+    </section>
+
     <section v-if="step === 2" class="setting-drawer__section ds-resource-section">
       <template v-if="isGitLabConnector(form.type)">
         <h4 class="setting-drawer__section-title">{{ t('datasource.gitlab.projects') }}</h4>
@@ -2896,6 +3037,23 @@ const drawerConfirmText = computed(() => {
 /* --- Step 2: resource picker (compact flat tree, matches KB selector) --- */
 .ds-resource-section {
   gap: 10px !important;
+}
+
+/* 本地目录：允许文件类型按用途分组，避免几十个扩展名排成一长串。 */
+.lf-ext-group {
+  margin-bottom: 12px;
+}
+
+.lf-ext-group__title {
+  margin-bottom: 6px;
+  font-size: var(--app-text-xs);
+  color: var(--td-text-color-secondary);
+}
+
+.lf-ext-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  gap: 4px 8px;
 }
 
 .ds-resource-hint {

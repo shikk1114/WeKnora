@@ -829,7 +829,39 @@ export default {
       rss: '同步 RSS / Atom 订阅源中的文章',
       gitlab: '同步 GitLab 项目中的文件',
       nextcloud: '通过 WebDAV 同步 Nextcloud 中的目录与文件',
-      seafile: '同步 Seafile 资料库中的目录与文件'
+      seafile: '同步 Seafile 资料库中的目录与文件',
+      local_folder: '绑定本机的一个文件夹，文件不复制、不改名、不改结构，原地只读引用'
+    },
+    localFolder: {
+      pathTitle: '本地目录',
+      pathLabel: '目录路径',
+      pathPlaceholder: '例如 D:\\资料\\产品文档',
+      pathHint: '填本机上的绝对路径。绑定的文件夹就是知识库的文档来源，不支持绑定整块磁盘或整个用户目录。',
+      inPlaceHint: '文件不会被复制、改名或移动，知识库只读取原位置的文件；在磁盘上改动文件后，下次同步会自动更新。',
+      allowNetworkLabel: '允许网络路径',
+      allowNetworkHint: '默认关闭。开启后可绑定 UNC 路径（\\\\服务器\\共享）；NAS 建议先映射为本地盘符再绑定。',
+      rulesTitle: '范围与排除规则',
+      includeLabel: '允许的文件类型',
+      includeHint: '不勾选表示全部可解析类型。系统无法解析的类型即使勾选也不会入库，会在同步日志里计入跳过。',
+      group: {
+        document: '文档',
+        slides: '演示文稿',
+        sheet: '表格',
+        image: '图片',
+        audio: '音频',
+        data: '数据 / 配置'
+      },
+      excludeFoldersLabel: '排除的文件夹',
+      excludeFoldersPlaceholder: '.git, node_modules, 草稿',
+      excludeFoldersHint: '名称或相对路径，逗号分隔。.git、.svn、node_modules、__pycache__ 等依赖与版本库目录已内置忽略，无需重复填写。',
+      excludeExtLabel: '排除的扩展名',
+      excludeExtPlaceholder: 'tmp, bak',
+      excludePatternsLabel: '排除的文件名模式',
+      excludePatternsPlaceholder: '~$*, *.draft.*',
+      excludePatternsHint: '逗号分隔的通配符，匹配文件名。Office 临时锁文件（~$*）已内置忽略。',
+      maxSizeLabel: '单文件大小上限（MB）',
+      maxSizePlaceholder: '留空表示跟随系统上限',
+      maxSizeHint: '只能小于等于系统上传上限；超过该大小的文件会被跳过并计入同步日志。'
     },
     connector: {
       feishu: '飞书',
@@ -844,7 +876,8 @@ export default {
       rss: 'RSS / Atom 订阅',
       gitlab: 'GitLab',
       nextcloud: 'Nextcloud',
-      seafile: 'Seafile'
+      seafile: 'Seafile',
+      local_folder: '本地文件夹'
     },
     logDetail: {
       startTime: '开始时间',
