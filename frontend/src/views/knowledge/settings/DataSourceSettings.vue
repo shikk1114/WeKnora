@@ -12,6 +12,7 @@ import {
   type DataSource,
 } from '@/api/datasource'
 import { humanizeCron, relativeTime } from '@/utils/cronHumanize'
+import { watchDataSourceSync } from '@/utils/datasourceSyncWatch'
 import DataSourceEditorDialog from './DataSourceEditorDialog.vue'
 import DataSourceSyncLogs from './DataSourceSyncLogs.vue'
 import DataSourceTypeIcon from './DataSourceTypeIcon.vue'
@@ -36,18 +37,6 @@ const logsVisible = ref(false)
 const logsDsId = ref('')
 const logsDsName = ref('')
 const pollTimer = ref<number | null>(null)
-// 记住每个数据源"上次看到的同步日志 ID"。轮询发现日志换了新的一条、
-// 且已不在 running，就说明这一轮跑完了，通知知识库列表刷新。
-// 只比对日志 ID 而不比对 running→finished 的状态跳变，是因为小目录的
-// 一轮同步可能在 3 秒轮询间隔内就跑完，永远看不到 running 中间态。
-const seenSyncLogIds = new Map<string, string>()
-let syncLogBaselineReady = false
-
-function notifyKnowledgeChanged() {
-  window.dispatchEvent(new CustomEvent('knowledgeFileUploaded', {
-    detail: { kbId: props.kbId, settled: true },
-  }))
-}
 
 function stopPolling() {
   if (pollTimer.value !== null) {
@@ -74,17 +63,10 @@ async function loadList(silent = false) {
     }
     emit('count', dataSources.value.length)
 
-    // 同步结束 → 让知识库列表/目录树/标签自己刷新，省掉用户手动 F5。
-    let finishedSync = false
-    for (const ds of dataSources.value) {
-      const logId = ds.latest_sync_log?.id || ''
-      const prev = seenSyncLogIds.get(ds.id) || ''
-      const running = ds.latest_sync_log?.status === 'running'
-      if (logId) seenSyncLogIds.set(ds.id, logId)
-      if (syncLogBaselineReady && logId && logId !== prev && !running) finishedSync = true
+    // 有同步在跑 → 交给独立的看护去等它结束，然后通知文档列表刷新。
+    if (dataSources.value.some(ds => ds.latest_sync_log?.status === 'running')) {
+      watchDataSourceSync(props.kbId)
     }
-    syncLogBaselineReady = true
-    if (finishedSync) notifyKnowledgeChanged()
 
     const hasRunningSync = dataSources.value.some(ds => ds.latest_sync_log?.status === 'running')
     if (hasRunningSync) {
@@ -129,9 +111,10 @@ async function handleSync(ds: DataSource) {
   try {
     await triggerSync(ds.id)
     MessagePlugin.success(t('datasource.syncTriggered'))
+    // 脱开组件的看护：即使马上关掉设置面板，同步跑完后列表也会自己刷新。
+    watchDataSourceSync(props.kbId)
     await loadList(true)
-    // 触发接口返回时日志可能还没落库，补一次 3 秒后的复查；跑完会由
-    // loadList 里的日志变化检测去通知列表刷新。
+    // 触发接口返回时日志可能还没落库，补一次 3 秒后的复查刷新卡片状态。
     schedulePolling()
   } catch (e: any) {
     MessagePlugin.error(e?.message || e?.error || t('datasource.syncFailed'))

@@ -21,6 +21,7 @@ import SettingDrawer from '@/components/settings/SettingDrawer.vue'
 import DataSourceTypeIcon from './DataSourceTypeIcon.vue'
 import { getDatasourceIconUrl } from './datasourceIcons'
 import { IMPORT_FILE_TYPE_GROUPS } from '@/constants/importFileTypes'
+import { watchDataSourceSync } from '@/utils/datasourceSyncWatch'
 
 const props = defineProps<{
   kbId: string
@@ -1609,6 +1610,7 @@ async function handleSubmit() {
     } else {
       try {
         await triggerSync(dataSourceId)
+        watchDataSourceSync(props.kbId)
         MessagePlugin.success(t('datasource.createAndSyncSuccess'))
       } catch (e: any) {
         MessagePlugin.warning(e?.message || e?.error || t('datasource.createButSyncFailed'))
