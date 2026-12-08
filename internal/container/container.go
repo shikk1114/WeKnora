@@ -564,6 +564,8 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Invoke(startDataSourceScheduler))
 	// [local-folder] 二开：给只读文件服务接上"数据源ID → 磁盘根目录"的解析函数。
 	must(container.Invoke(registerLocalFolderRootResolver))
+	// [local-folder] 二开：发布"本部署是否允许绑定本机目录"的进程级开关。
+	must(container.Invoke(registerLocalFolderAvailability))
 	logger.Debugf(ctx, "[Container] Data source sync framework registered")
 	must(container.Invoke(startAuditLogRetention))
 	logger.Debugf(ctx, "[Container] Audit log retention runner registered")
@@ -2106,6 +2108,32 @@ func registerIMService(imService *imPkg.Service, cleaner interfaces.ResourceClea
 		imService.Stop()
 		return nil
 	})
+}
+
+// [local-folder] 二开：本地目录连接器读的是用户本机路径，只有在"后端与用户
+// 同机"的桌面壳里才成立。能力位与连接器注册表共用这一个开关，避免出现
+// "卡片显示可用、实际创建被拒"或反过来的两套真相。
+//
+// 判定顺序：
+//  1. 桌面形态（desktop build tag，HostSandbox.Desktop=true）→ 允许；
+//  2. 环境变量 WEKNORA_LOCAL_FOLDER_ENABLED 显式覆盖（Lite 冒烟/开发环境
+//     没有 desktop tag，但需要验证本地目录功能）；
+//  3. 其它形态（Web / 企业部署）→ 拒绝，且服务端创建接口同步拒绝。
+func registerLocalFolderAvailability(host service.HostSandboxManager) {
+	enabled := host.Desktop
+	if raw, ok := os.LookupEnv("WEKNORA_LOCAL_FOLDER_ENABLED"); ok {
+		trimmed := strings.TrimSpace(raw)
+		if parsed, err := strconv.ParseBool(trimmed); err == nil {
+			enabled = parsed
+		} else if trimmed != "" {
+			logger.Warnf(context.Background(),
+				"[local-folder] invalid WEKNORA_LOCAL_FOLDER_ENABLED=%q, falling back to desktop=%v",
+				trimmed, host.Desktop)
+		}
+	}
+	datasource.SetLocalFolderEnabled(enabled)
+	logger.Infof(context.Background(),
+		"[local-folder] connector enabled=%v (desktop=%v)", enabled, host.Desktop)
 }
 
 // [local-folder] 二开：根目录只从 data_sources.config.settings.root_path 读取，

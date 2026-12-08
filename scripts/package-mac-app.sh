@@ -66,7 +66,9 @@ eval "$(./scripts/get_version.sh env)"
 LDFLAGS="$(./scripts/get_version.sh ldflags) -X 'google.golang.org/protobuf/reflect/protoregistry.conflictPolicy=warn'"
 
 # 默认生成 Wails 绑定（供 window.go.main.App.* 等）；若加 -skipbindings 则需在 OnDomReady 注入 __WEKNORA_API_BASE__
-(cd cmd/desktop && wails build -clean -tags "sqlite_fts5" -ldflags="$LDFLAGS" -o "${APP_NAME}")
+# desktop 标签与 Windows 的 build-desktop.ps1 保持一致：HostSandbox.Stub 只有 !desktop 时生效，
+# 漏掉它会让 macOS 包被当成"无桌面壳"的 Web 部署（本地目录数据源、宿主沙箱都会被门控关掉）。
+(cd cmd/desktop && wails build -clean -tags "desktop sqlite_fts5" -ldflags="$LDFLAGS" -o "${APP_NAME}")
 
 # ── Step 3: Copy generated .app to dist ──
 echo ">> Assembling package..."

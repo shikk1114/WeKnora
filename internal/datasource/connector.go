@@ -2,9 +2,34 @@ package datasource
 
 import (
 	"context"
+	"sync/atomic"
 
 	"github.com/Tencent/WeKnora/internal/types"
 )
+
+// [local-folder] 二开：本地目录连接器读的是"这台机器上的路径"，只有在后端与
+// 用户同机（桌面壳，desktop build tag）时才有意义。Web / 企业部署里暴露它，
+// 等于把一个"按路径读本机任意目录"的入口开给远程用户，因此进程级默认关闭，
+// 由 container 在启动时按桌面形态（或显式环境变量）打开。
+//
+// 默认值保持 true 是为了不改变既有单测与库内既有数据源的可用性；真正的
+// 生产判断只发生在 container 的 registerLocalFolderAvailability 一处。
+var localFolderEnabled atomic.Bool
+
+func init() {
+	localFolderEnabled.Store(true)
+}
+
+// SetLocalFolderEnabled publishes the process-wide availability of the
+// local-folder connector. Container wiring owns this value.
+func SetLocalFolderEnabled(enabled bool) {
+	localFolderEnabled.Store(enabled)
+}
+
+// LocalFolderEnabled reports whether new local-folder bindings are allowed.
+func LocalFolderEnabled() bool {
+	return localFolderEnabled.Load()
+}
 
 // Connector is the interface that all external data source connectors must implement.
 // Each connector (Feishu, Notion, Confluence, etc.) provides an implementation of this interface.
@@ -389,6 +414,11 @@ var ConnectorMetadataRegistry = map[string]ConnectorMetadata{
 func ListAvailableConnectors() []ConnectorMetadata {
 	metadata := make([]ConnectorMetadata, 0, len(ConnectorMetadataRegistry))
 	for _, meta := range ConnectorMetadataRegistry {
+		// [local-folder] 二开：非桌面形态不下发该类型，前端"添加数据源"里
+		// 就不会出现本地文件夹卡片；服务端另有创建校验兜底。
+		if meta.Type == types.ConnectorTypeLocalFolder && !LocalFolderEnabled() {
+			continue
+		}
 		metadata = append(metadata, meta)
 	}
 

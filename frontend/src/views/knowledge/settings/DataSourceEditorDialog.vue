@@ -22,6 +22,7 @@ import DataSourceTypeIcon from './DataSourceTypeIcon.vue'
 import { getDatasourceIconUrl } from './datasourceIcons'
 import { IMPORT_FILE_TYPE_GROUPS } from '@/constants/importFileTypes'
 import { watchDataSourceSync } from '@/utils/datasourceSyncWatch'
+import { useDeploymentCapabilitiesStore } from '@/stores/deploymentCapabilities'
 
 const props = defineProps<{
   kbId: string
@@ -35,6 +36,11 @@ const { t } = useI18n()
 const isEdit = computed(() => !!props.dataSource)
 const step = ref(0)
 const submitting = ref(false)
+
+// [local-folder] 二开：本地目录类型只在桌面形态出现。能力探测尚未返回时先
+// 不渲染该卡片，避免"先闪一下再消失"；探测失败仍按 fail-open 视为支持。
+const deploymentCapabilities = useDeploymentCapabilitiesStore()
+void deploymentCapabilities.ensureLoaded()
 
 // In edit mode the credential "configured?" flag travels on the main
 // DataSource response (DataSource.credentials.credentials.configured —
@@ -864,6 +870,13 @@ const connectorDefs = computed<ConnectorDef[]>(() => [
   },
 ])
 
+// [local-folder] 二开：能力位为 false 时不展示本地文件夹卡片；编辑既有
+// 本地目录源仍走 connectorDefs（currentDef），不受这里影响。
+const localFolderSupported = computed(() =>
+  deploymentCapabilities.loaded
+  && deploymentCapabilities.isSupported('datasource.local_folder'))
+const selectableConnectorDefs = computed(() =>
+  connectorDefs.value.filter(def => def.type !== 'local_folder' || localFolderSupported.value))
 
 const currentDef = computed(() => connectorDefs.value.find(d => d.type === form.value.type))
 
@@ -1868,7 +1881,7 @@ const drawerConfirmText = computed(() => {
       <h4 class="setting-drawer__section-title">{{ t('datasource.step.selectType') }}</h4>
       <div class="ds-type-grid">
         <button
-          v-for="def in connectorDefs"
+          v-for="def in selectableConnectorDefs"
           :key="def.type"
           type="button"
           :class="['ds-type-card', { disabled: !def.available }]"

@@ -19,6 +19,24 @@ test('capability filtering is fail-open unless backend explicitly disables a fea
   assert.equal(isDeploymentCapabilitySupported(capabilities, 'agents'), true)
 })
 
+test('local folder datasource hides only when the backend says desktop_only', () => {
+  assert.equal(isDeploymentCapabilitySupported({}, 'datasource.local_folder'), true)
+  assert.equal(
+    isDeploymentCapabilitySupported(
+      { 'datasource.local_folder': { supported: false, reason: 'desktop_only' } },
+      'datasource.local_folder',
+    ),
+    false,
+  )
+  assert.equal(
+    isDeploymentCapabilitySupported(
+      { 'datasource.local_folder': { supported: true } },
+      'datasource.local_folder',
+    ),
+    true,
+  )
+})
+
 test('organizations stay hidden in lite even when capabilities fail open', () => {
   assert.equal(
     isDeploymentCapabilitySupported({}, 'organizations', { liteMode: true }),

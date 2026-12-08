@@ -1,6 +1,7 @@
 package router
 
 import (
+	"github.com/Tencent/WeKnora/internal/datasource"
 	"github.com/Tencent/WeKnora/internal/handler"
 	"github.com/Tencent/WeKnora/internal/sandbox"
 	"github.com/Tencent/WeKnora/internal/sandbox/allocation"
@@ -29,5 +30,8 @@ func deploymentCapabilitiesFromRouter(params RouterParams) handler.DeploymentCap
 		SandboxHost:           params.HostSandbox.Manager != nil,
 		SandboxRemote:         params.SandboxConfigHandler != nil && !params.HostSandbox.Desktop,
 		SandboxUserAllocation: allocation.UserModeAvailable(),
+		// [local-folder] 二开：与连接器注册表使用同一个进程级开关，
+		// 能力位不会和"实际能不能绑"出现两套真相。
+		DatasourceLocalFolder: datasource.LocalFolderEnabled(),
 	})
 }

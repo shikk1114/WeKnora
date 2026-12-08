@@ -96,6 +96,12 @@ func (s *DataSourceService) CreateDataSource(ctx context.Context, ds *types.Data
 		return nil, err
 	}
 
+	// [local-folder] 二开：本地目录读的是本机路径，非桌面形态一律拒绝新建，
+	// 即便调用方绕过前端直接打 API 也拿不到这个能力。
+	if ds.Type == types.ConnectorTypeLocalFolder && !datasource.LocalFolderEnabled() {
+		return nil, datasource.ErrLocalFolderDisabled
+	}
+
 	// [local-folder] 二开：本地目录是"引用本机文件"，与云端数据源"托管副本"是两套
 	// 删除与同步语义。为保证一个知识库内文档来源单一，二者不允许共存，
 	// 且本地目录最多绑定一个。
@@ -250,6 +256,13 @@ func (s *DataSourceService) updateDataSource(
 	connectorType := ds.Type
 	if connectorType == "" {
 		connectorType = existing.Type
+	}
+	// [local-folder] 二开：允许继续维护既有本地目录源（改规则、改策略、解绑），
+	// 但不允许在非桌面形态把别的类型改成它，否则等于绕过创建闸门。
+	if connectorType == types.ConnectorTypeLocalFolder &&
+		existing.Type != types.ConnectorTypeLocalFolder &&
+		!datasource.LocalFolderEnabled() {
+		return nil, datasource.ErrLocalFolderDisabled
 	}
 	activatingDingTalk := connectorType == types.ConnectorTypeDingTalk &&
 		existing.Status == types.DataSourceStatusPaused && ds.Status == types.DataSourceStatusActive

@@ -26,6 +26,8 @@ var DeploymentCapabilityKeys = []string{
 	"settings.sandbox.host",
 	"settings.sandbox.remote",
 	"settings.sandbox.user_allocation",
+	// [local-folder] 二开：本地目录数据源只在"后端与用户同机"的桌面形态出现。
+	"datasource.local_folder",
 }
 
 // DeploymentCapability describes whether a deployment exposes a feature route.
@@ -57,6 +59,8 @@ type DeploymentFeatureAvailability struct {
 	SandboxHost           bool
 	SandboxRemote         bool
 	SandboxUserAllocation bool
+	// [local-folder] 二开：桌面形态才允许绑定本机目录。
+	DatasourceLocalFolder bool
 }
 
 func supportedDeploymentCapability(supported bool) DeploymentCapability {
@@ -113,6 +117,12 @@ func BuildDeploymentCapabilities(
 		}
 	}
 
+	// [local-folder] 二开：本机目录只有桌面壳能读，Web / 企业部署一律不下发入口。
+	localFolder := DeploymentCapability{Supported: available.DatasourceLocalFolder}
+	if !localFolder.Supported {
+		localFolder.Reason = "desktop_only"
+	}
+
 	return DeploymentCapabilitiesData{
 		Edition: edition,
 		Capabilities: map[string]DeploymentCapability{
@@ -131,6 +141,7 @@ func BuildDeploymentCapabilities(
 			"settings.sandbox.host":            sandboxHost,
 			"settings.sandbox.remote":          sandboxRemote,
 			"settings.sandbox.user_allocation": sandboxUserAllocation,
+			"datasource.local_folder":          localFolder,
 		},
 	}
 }

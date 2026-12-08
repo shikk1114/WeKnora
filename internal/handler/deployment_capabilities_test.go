@@ -45,6 +45,22 @@ func TestBuildDeploymentCapabilitiesIncludesAllKeys(t *testing.T) {
 	}
 }
 
+func TestBuildDeploymentCapabilitiesLocalFolderFollowsDesktop(t *testing.T) {
+	off := BuildDeploymentCapabilities("lite", DeploymentFeatureAvailability{})
+	localFolder := off.Capabilities["datasource.local_folder"]
+	if localFolder.Supported {
+		t.Fatal("local_folder must stay hidden when the desktop gate is off")
+	}
+	if localFolder.Reason != "desktop_only" {
+		t.Fatalf("reason = %q, want desktop_only", localFolder.Reason)
+	}
+
+	on := BuildDeploymentCapabilities("lite", DeploymentFeatureAvailability{DatasourceLocalFolder: true})
+	if !on.Capabilities["datasource.local_folder"].Supported {
+		t.Fatal("local_folder must be exposed on the desktop")
+	}
+}
+
 func TestOverlayLiveDockerSandboxCapabilityIgnoresStartupSnapshot(t *testing.T) {
 	sandbox.ClearDockerBackendEnabledOverride()
 	t.Cleanup(sandbox.ClearDockerBackendEnabledOverride)

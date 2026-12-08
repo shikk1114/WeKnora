@@ -71,6 +71,17 @@ type HousekeepingService struct {
 // clients poll far more often than a backlog changes.
 const queuedProbeTTL = time.Minute
 
+// [local-folder] 二开：数据源同步日志的回收边界。
+//
+// 只有"跑了 2 小时以上"且"30 分钟没有任何进度心跳"才回收。后一条是防误杀：
+// 流式连接器在每个分页 checkpoint 会把计数写回日志，活着的长同步 updated_at
+// 一直是新的；死掉的 goroutine 则停在上次写入处不动。
+const (
+	staleSyncRunWindow = 2 * time.Hour
+	staleSyncHeartbeat = 30 * time.Minute
+	staleSyncMessage   = "Sync reclaimed: running for over 2h with no progress for 30m"
+)
+
 // openSpanStatuses are the span states meaning "this span never finished".
 var openSpanStatuses = []string{types.SpanStatusPending, types.SpanStatusRunning}
 
@@ -261,6 +272,16 @@ func (h *HousekeepingService) runSweep(ctx context.Context) {
 			queueSkipped)
 	}
 
+	// Sweep D2 (二开): data source sync logs stuck in "running".
+	//
+	// Startup healing (resetPendingTasks) only covers the restart case. A run
+	// that dies while the process keeps living — a panicked ingest goroutine,
+	// a lost task, a terminal status never written — leaves one row running
+	// forever. HasRunningSync then answers true for that data source, every
+	// schedule/manual trigger exits early, and the card shows "running" while
+	// nothing happens. Periodic reclaim is the only way out without a restart.
+	h.reclaimStaleSyncLogs(ctx)
+
 	// Sweep B: knowledge summary stuck. Summary is post-parse; threshold
 	// is shorter because summary tasks are bounded by a single LLM call.
 	// No span heartbeat exists for the summary stage (it lives in a
@@ -359,6 +380,36 @@ func (h *HousekeepingService) runSweep(ctx context.Context) {
 // the stuck sweep. It is far above any healthy Wiki backlog wait; past it the
 // op is treated as one its consumer will never take.
 const wikiHoldLimit = 48 * time.Hour
+
+// reclaimStaleSyncLogs flips "running" sync logs that outlived any plausible
+// run to "failed". One UPDATE with both conditions keeps it atomic: a second
+// sweep tick, or a manual trigger, cannot observe a half-reclaimed row.
+func (h *HousekeepingService) reclaimStaleSyncLogs(ctx context.Context) {
+	// 同步日志的 started_at / updated_at 一律以 UTC 写入（见 CreateSyncLog 与
+	// streamSyncHandler.Checkpoint），阈值也必须用 UTC：SQLite 把时间存成带
+	// 时区偏移的字符串，本地时间做上界会与 UTC 行错开 8 小时，等于把刚起步
+	// 的同步也判成僵尸。
+	now := time.Now().UTC()
+	res := h.db.WithContext(ctx).Model(&types.SyncLog{}).
+		Where("status = ? AND started_at < ? AND updated_at < ?",
+			types.SyncLogStatusRunning,
+			now.Add(-staleSyncRunWindow),
+			now.Add(-staleSyncHeartbeat)).
+		Updates(map[string]interface{}{
+			"status":        types.SyncLogStatusFailed,
+			"error_message": staleSyncMessage,
+			"finished_at":   &now,
+		})
+	if res.Error != nil {
+		logger.Warnf(ctx, "[Housekeeping] stale sync reclaim failed: %v", res.Error)
+		return
+	}
+	if res.RowsAffected > 0 {
+		logger.Warnf(ctx,
+			"[Housekeeping] reclaimed %d stale data source sync log(s): running > %s with no progress for %s",
+			res.RowsAffected, staleSyncRunWindow, staleSyncHeartbeat)
+	}
+}
 
 // splitExpiredWikiHolds separates Wiki-held rows whose last progress (row
 // update or span heartbeat) predates cutoff.

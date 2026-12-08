@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/Tencent/WeKnora/internal/application/service"
+	"github.com/Tencent/WeKnora/internal/datasource"
 	"github.com/Tencent/WeKnora/internal/handler"
 	"github.com/Tencent/WeKnora/internal/sandbox"
 	"github.com/gin-gonic/gin"
@@ -79,6 +80,22 @@ func TestBuildDeploymentCapabilitiesReflectsMissingRoutes(t *testing.T) {
 	}
 	if !result.Capabilities["settings.storage"].Supported {
 		t.Fatal("an available route should remain supported")
+	}
+}
+
+func TestDeploymentCapabilitiesFollowLocalFolderGate(t *testing.T) {
+	t.Cleanup(func() { datasource.SetLocalFolderEnabled(true) })
+
+	datasource.SetLocalFolderEnabled(false)
+	off := deploymentCapabilitiesFromRouter(RouterParams{}).Capabilities["datasource.local_folder"]
+	if off.Supported {
+		t.Fatal("gate off must hide local_folder")
+	}
+
+	datasource.SetLocalFolderEnabled(true)
+	on := deploymentCapabilitiesFromRouter(RouterParams{}).Capabilities["datasource.local_folder"]
+	if !on.Supported {
+		t.Fatal("gate on must expose local_folder")
 	}
 }
 

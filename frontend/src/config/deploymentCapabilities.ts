@@ -14,6 +14,7 @@ export const DEPLOYMENT_CAPABILITY_KEYS = [
   'settings.sandbox.host',
   'settings.sandbox.remote',
   'settings.sandbox.user_allocation',
+  'datasource.local_folder',
 ] as const
 
 export type DeploymentCapabilityKey = typeof DEPLOYMENT_CAPABILITY_KEYS[number]

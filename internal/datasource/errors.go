@@ -22,6 +22,10 @@ var (
 	ErrInvalidConfig      = errors.New("invalid configuration")
 	ErrInvalidCredentials = errors.New("invalid credentials")
 
+	// [local-folder] 二开：非桌面形态不接受新的本地目录绑定。既有数据源
+	// 仍可读取/同步/解绑，只是不能再新增或把别的类型改成它。
+	ErrLocalFolderDisabled = errors.New("本地目录数据源仅在桌面版可用")
+
 	// Sync errors
 	ErrSyncFailed       = errors.New("sync operation failed")
 	ErrSyncCanceled     = errors.New("sync operation was canceled")
