@@ -1,11 +1,16 @@
 import { listDataSources } from '@/api/datasource'
+import {
+  DATASOURCE_POLL_MS,
+  datasourcePollIntervalMs,
+} from '@/utils/datasourcePollInterval'
 import { watchDataSourceSync } from '@/utils/datasourceSyncWatch'
 
 // 页面级“定时同步”看护：设置面板关着时，定时任务跑完也要让列表自己更新。
-// 空闲 60 秒一次（与右上角通知铃铛同频），页面隐藏时完全不发请求；
+// 默认 60 秒一次（与右上角通知铃铛同频），页面隐藏时完全不发请求；
+// 当前库绑定了本地目录数据源（常见 1/5 分钟档）时收紧到 30 秒，让定时结果尽快可见。
 // 一旦发现某条数据源正在同步，就交给 datasourceSyncWatch 以 2 秒节奏盯着，
 // 避免为了“尽快看到完成”把空闲轮询也压到几秒一次。
-const POLL_MS = 60_000
+const POLL_MS = DATASOURCE_POLL_MS
 
 interface PollState {
   stop: () => void
@@ -19,7 +24,8 @@ export function startDatasourceSyncPoll(kbId: string): void {
   let stopped = false
   let inFlight = false
   let initialized = false
-  let timer: ReturnType<typeof setInterval> | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let intervalMs = POLL_MS
   const baseline = new Map<string, string>()
 
   const refresh = () => {
@@ -28,12 +34,15 @@ export function startDatasourceSyncPoll(kbId: string): void {
     }))
   }
 
-  const tick = async () => {
+  async function tick() {
     if (stopped || inFlight || document.visibilityState === 'hidden') return
     inFlight = true
     try {
       const res: any = await listDataSources(kbId)
       const list = Array.isArray(res) ? res : (res?.data ?? [])
+      // 本地目录源常用 1/5 分钟档，卡片要尽快跟上，轮询收紧到 30 秒；
+      // 其余连接器仍是 60 秒，避免为云端 API 增加无谓请求。
+      intervalMs = datasourcePollIntervalMs(list)
       let changed = false
       let watching = false
       for (const ds of list) {
@@ -62,7 +71,14 @@ export function startDatasourceSyncPoll(kbId: string): void {
       // 轮询失败静默：下一轮再试，不打扰用户。
     } finally {
       inFlight = false
+      scheduleNext()
     }
+  }
+
+  function scheduleNext() {
+    if (stopped) return
+    clearTimeout(timer)
+    timer = setTimeout(() => { void tick() }, intervalMs)
   }
 
   const onVisible = () => {
@@ -72,7 +88,7 @@ export function startDatasourceSyncPoll(kbId: string): void {
   const state: PollState = {
     stop: () => {
       stopped = true
-      clearInterval(timer)
+      clearTimeout(timer)
       document.removeEventListener('visibilitychange', onVisible)
       running.delete(kbId)
     },
@@ -80,7 +96,6 @@ export function startDatasourceSyncPoll(kbId: string): void {
   running.set(kbId, state)
 
   void tick()
-  timer = setInterval(() => { void tick() }, POLL_MS)
   document.addEventListener('visibilitychange', onVisible)
 }
 

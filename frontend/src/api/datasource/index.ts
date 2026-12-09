@@ -23,6 +23,8 @@ export interface DataSource {
   created_at: string
   updated_at: string
   latest_sync_log?: SyncLog
+  /** Newest run that moved at least one item; drives the card's +N/~N/-N pills. */
+  headline_sync_log?: SyncLog
 }
 
 /**

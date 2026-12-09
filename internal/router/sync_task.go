@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -29,11 +32,36 @@ type SyncTaskExecutor struct {
 	// task exhausts its retries, so a document whose task gave up is marked
 	// failed instead of spinning until the housekeeping sweep.
 	onFinalFailure func(context.Context, *asynq.Task, error)
+	// parseSem bounds concurrent document parsing in Lite mode. A 1-minute
+	// local-folder schedule can hand dozens of files to the executor at once;
+	// without a bound every one of them starts its own walk+LLM pipeline.
+	// Only document:process takes a slot (chat attachments, wiki, memory do not).
+	parseSem chan struct{}
+}
+
+// defaultLiteParseConcurrency keeps a laptop's CPU/LLM tokens sane when a
+// minute-level sync discovers a batch of changed files.
+const defaultLiteParseConcurrency = 4
+
+func liteParseConcurrency() int {
+	raw := strings.TrimSpace(os.Getenv("WEKNORA_LITE_PARSE_CONCURRENCY"))
+	if raw == "" {
+		return defaultLiteParseConcurrency
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		logger.Warnf(context.Background(),
+			"[SyncTask] invalid WEKNORA_LITE_PARSE_CONCURRENCY=%q, using %d",
+			raw, defaultLiteParseConcurrency)
+		return defaultLiteParseConcurrency
+	}
+	return n
 }
 
 func NewSyncTaskExecutor() *SyncTaskExecutor {
 	return &SyncTaskExecutor{
 		handlers: make(map[string]func(context.Context, *asynq.Task) error),
+		parseSem: make(chan struct{}, liteParseConcurrency()),
 	}
 }
 
@@ -189,6 +217,14 @@ func (e *SyncTaskExecutor) Enqueue(task *asynq.Task, opts ...asynq.Option) (*asy
 		}
 		if options.delay > 0 {
 			time.Sleep(options.delay)
+		}
+
+		// Throttle document parsing in Lite mode: a burst of changed files waits
+		// here instead of all starting their own pipeline at once. The slot is
+		// held across retries and released when this task goroutine exits.
+		if task.Type() == types.TypeDocumentProcess && e.parseSem != nil {
+			e.parseSem <- struct{}{}
+			defer func() { <-e.parseSem }()
 		}
 
 		// Tag as a background worker execution so the per-model concurrency

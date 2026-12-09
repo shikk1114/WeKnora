@@ -385,7 +385,7 @@ func TestScheduler_InvalidReplacementPreservesSchedule(t *testing.T) {
 }
 
 func TestValidateSyncSchedule(t *testing.T) {
-	for _, schedule := range []string{"", "0 0 */6 * * *", "@hourly", "@every 6h", "CRON_TZ=UTC 0 0 * * * *"} {
+	for _, schedule := range []string{"", "0 0 */6 * * *", "@hourly", "@every 6h", "CRON_TZ=UTC 0 0 * * * *", "0 * * * * *", "0 */5 * * * *", "0 */10 * * * *"} {
 		t.Run(schedule, func(t *testing.T) {
 			if err := ValidateSyncSchedule(schedule); err != nil {
 				t.Fatal(err)

@@ -20,6 +20,12 @@ import {
 import SettingDrawer from '@/components/settings/SettingDrawer.vue'
 import DataSourceTypeIcon from './DataSourceTypeIcon.vue'
 import { getDatasourceIconUrl } from './datasourceIcons'
+import {
+  DEFAULT_SCHEDULE,
+  LOCAL_FOLDER_DEFAULT_SCHEDULE,
+  isMinuteLevelSchedule,
+  schedulePresetsFor,
+} from './datasourceSchedulePresets'
 import { IMPORT_FILE_TYPE_GROUPS } from '@/constants/importFileTypes'
 import { watchDataSourceSync } from '@/utils/datasourceSyncWatch'
 import { useDeploymentCapabilitiesStore } from '@/stores/deploymentCapabilities'
@@ -645,14 +651,13 @@ const prereqExpanded = ref(false)
 // Temp data source for resource listing
 const tempDsId = ref('')
 
-// Schedule presets
-const schedulePresets = computed(() => [
-  { label: t('datasource.schedule30min'), value: '0 */30 * * * *' },
-  { label: t('datasource.schedule1h'), value: '0 0 * * * *' },
-  { label: t('datasource.schedule6h'), value: '0 0 */6 * * *' },
-  { label: t('datasource.schedule12h'), value: '0 0 */12 * * *' },
-  { label: t('datasource.schedule24h'), value: '0 0 2 * * *' },
-])
+// Schedule presets. Minute-level cadences are only offered for local folders.
+const schedulePresets = computed(() =>
+  schedulePresetsFor(form.value.type).map((preset) => ({
+    label: t(`datasource.${preset.key}`),
+    value: preset.value,
+  })),
+)
 
 // --- Connector definitions ---
 interface ConnectorDef {
@@ -1065,7 +1070,12 @@ function selectType(def: ConnectorDef) {
     // 官方默认是 true（沿用云端连接器的习惯），这里对本地目录默认关闭，用户可在本步手动打开。
     if (!isEdit.value) {
       form.value.sync_deletions = false
+      // 本地目录的默认节奏是 5 分钟：新建后无需手动点同步即可看到新文件。
+      form.value.sync_schedule = LOCAL_FOLDER_DEFAULT_SCHEDULE
     }
+  } else if (!isEdit.value && isMinuteLevelSchedule(form.value.sync_schedule)) {
+    // 从本地目录切到云端连接器时收回分钟级档位，避免对远端 API 高频轮询。
+    form.value.sync_schedule = DEFAULT_SCHEDULE
   }
   // A new Yuque source opts into the book's folder hierarchy. Only on create:
   // an existing source keeps what it was built with, so the "folder layout is

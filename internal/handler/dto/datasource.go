@@ -39,6 +39,9 @@ type DataSourceResponse struct {
 	UpdatedAt            time.Time            `json:"updated_at"`
 	TotalItemsSynced     int64                `json:"total_items_synced" extensions:"x-agent"`
 	LatestSyncLog        *types.SyncLog       `json:"latest_sync_log,omitempty"`
+	// HeadlineSyncLog backs the card's "+N / ~N / -N" pills: the newest run
+	// that moved something, while status/time keep reading LatestSyncLog.
+	HeadlineSyncLog *types.SyncLog `json:"headline_sync_log,omitempty"`
 	// Single logical credential field — DataSource credentials are a
 	// per-connector atomic map, so "configured?" applies to the whole set.
 	Credentials map[string]CredentialFieldMetadata `json:"credentials,omitempty"`
@@ -90,6 +93,7 @@ func NewDataSourceResponse(ds *types.DataSource) *DataSourceResponse {
 		UpdatedAt:            ds.UpdatedAt,
 		TotalItemsSynced:     ds.TotalItemsSynced,
 		LatestSyncLog:        ds.LatestSyncLog,
+		HeadlineSyncLog:      ds.HeadlineSyncLog,
 		Credentials: map[string]CredentialFieldMetadata{
 			"credentials": {Configured: configured},
 		},

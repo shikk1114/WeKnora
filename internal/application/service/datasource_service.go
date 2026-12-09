@@ -157,15 +157,43 @@ func (s *DataSourceService) ListDataSources(ctx context.Context, kbID string) ([
 		return nil, err
 	}
 
-	// Attach latest sync log to each data source
+	// Attach latest sync log to each data source. One query per source returns
+	// the newest five rows, which is also the window the card headline looks at.
 	for _, ds := range dataSources {
-		log, _ := s.syncLogRepo.FindLatest(ctx, ds.ID)
-		if log != nil {
-			ds.LatestSyncLog = log
+		recent, _ := s.syncLogRepo.FindByDataSource(ctx, ds.ID, headlineSyncLogWindow, 0)
+		if len(recent) > 0 {
+			ds.LatestSyncLog = recent[0]
+			// The card headline keeps the last run that actually moved items, so
+			// a 1-minute local-folder schedule sitting at "0 changes" does not
+			// wipe the +N the user is looking at. Status/running still read
+			// LatestSyncLog.
+			ds.HeadlineSyncLog = pickHeadlineSyncLog(recent)
 		}
 	}
 
 	return dataSources, nil
+}
+
+// headlineSyncLogWindow bounds how far back the card headline looks. Five runs
+// covers a few idle cycles of the fastest (1-minute) schedule without letting
+// an old result linger forever.
+const headlineSyncLogWindow = 5
+
+// pickHeadlineSyncLog returns the most recent run that processed at least one
+// item, falling back to the newest run when every recent run was a no-op.
+func pickHeadlineSyncLog(logs []*types.SyncLog) *types.SyncLog {
+	if len(logs) == 0 {
+		return nil
+	}
+	for _, log := range logs {
+		if log != nil && log.ItemsTotal > 0 {
+			return log
+		}
+	}
+	if logs[0] != nil {
+		return logs[0]
+	}
+	return nil
 }
 
 // UpdateDataSource updates an existing data source

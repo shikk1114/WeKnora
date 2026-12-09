@@ -144,6 +144,12 @@ type DataSource struct {
 
 	// Latest sync log (not stored in DB, populated on query)
 	LatestSyncLog *SyncLog `json:"latest_sync_log" gorm:"-"`
+
+	// Headline sync log drives the card's "+N / ~N / -N" pills. It is the most
+	// recent run in the last five that actually moved something, so a minute
+	// schedule idling at "0 changes" does not erase the last real result.
+	// Status and time still come from LatestSyncLog.
+	HeadlineSyncLog *SyncLog `json:"headline_sync_log,omitempty" gorm:"-"`
 }
 
 // TableName specifies the table name for DataSource

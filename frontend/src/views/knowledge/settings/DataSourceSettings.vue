@@ -169,8 +169,21 @@ function lastSyncFullTime(ds: DataSource) {
   return new Date(ds.last_sync_at).toLocaleString()
 }
 
+// Pills may describe an older run than the "上次同步" time (the newest run can
+// be a 0-change minute check). Show that run's own time on hover so the number
+// and its timestamp never disagree.
+function headlineSyncFullTime(ds: DataSource) {
+  const log = ds.headline_sync_log || ds.latest_sync_log
+  const at = log?.finished_at || log?.started_at
+  if (!at) return ''
+  return new Date(at).toLocaleString()
+}
+
 function syncResultPills(ds: DataSource) {
-  const log = ds.latest_sync_log
+  // Pills show the last run that actually moved files, so a minute-level
+  // schedule idling at "0 changes" does not erase the last visible result.
+  // Status and time still come from latest_sync_log.
+  const log = ds.headline_sync_log || ds.latest_sync_log
   if (!log) return []
   const pills: { text: string; cls: string }[] = []
   if (log.items_created > 0) pills.push({ text: `+${log.items_created}`, cls: 'created' })
@@ -323,6 +336,7 @@ onBeforeUnmount(stopPolling)
                   v-for="pill in syncResultPills(ds)"
                   :key="pill.cls"
                   class="ds-card__metric"
+                  :title="headlineSyncFullTime(ds)"
                 >{{ pill.text }}</span>
               </template>
             </p>
