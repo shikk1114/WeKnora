@@ -1065,6 +1065,8 @@ function selectType(def: ConnectorDef) {
       ...(form.value.config.settings || {}),
       root_path: form.value.config.settings?.root_path || '',
       allow_network_path: form.value.config.settings?.allow_network_path ?? false,
+      // 失效文档保留期：新建默认 30 天；后端也会兜底补默认值。
+      missing_retention_days: form.value.config.settings?.missing_retention_days ?? 30,
     }
     // 只读引用模式下"同步删除"意味着源端删了就把库内条目也删掉，风险高于云端托管。
     // 官方默认是 true（沿用云端连接器的习惯），这里对本地目录默认关闭，用户可在本步手动打开。
@@ -2504,6 +2506,17 @@ const drawerConfirmText = computed(() => {
           :placeholder="t('datasource.localFolder.maxSizePlaceholder')"
         />
         <p class="form-desc">{{ t('datasource.localFolder.maxSizeHint') }}</p>
+      </div>
+
+      <div class="form-item">
+        <label class="form-label">{{ t('datasource.localFolder.retentionLabel') }}</label>
+        <t-select v-model="form.config.settings.missing_retention_days" :placeholder="t('datasource.localFolder.retention30')">
+          <t-option :value="30" :label="t('datasource.localFolder.retention30')" />
+          <t-option :value="7" :label="t('datasource.localFolder.retention7')" />
+          <t-option :value="90" :label="t('datasource.localFolder.retention90')" />
+          <t-option :value="0" :label="t('datasource.localFolder.retentionForever')" />
+        </t-select>
+        <p class="form-desc">{{ t('datasource.localFolder.retentionHint') }}</p>
       </div>
     </section>
 

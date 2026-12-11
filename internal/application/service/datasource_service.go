@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"mime/multipart"
 	"os"
-	"path"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -112,6 +111,16 @@ func (s *DataSourceService) CreateDataSource(ctx context.Context, ds *types.Data
 	// Validate configuration
 	if cfg, err := ds.ParseConfig(); err == nil && cfg != nil {
 		cfg.StripNonSecretCredentials(ds.Type)
+		// [local-folder] 二开：失效保留期缺省落 30 天，写进配置而不是只靠代码默认，
+		// 这样界面回读、改配、导出时都能看到实际生效的值。
+		if ds.Type == types.ConnectorTypeLocalFolder {
+			if cfg.Settings == nil {
+				cfg.Settings = map[string]interface{}{}
+			}
+			if _, ok := cfg.Settings[SettingLocalFolderMissingRetentionDays]; !ok {
+				cfg.Settings[SettingLocalFolderMissingRetentionDays] = LocalFolderDefaultMissingRetentionDays
+			}
+		}
 		if blob, err := cfg.ToJSON(); err == nil {
 			ds.Config = blob
 		}
@@ -966,6 +975,17 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 		return err
 	}
 
+	// [local-folder] 二开：每轮成功同步后清一次到期失效文档。
+	// 放在这里而不是单开定时任务，是因为只有"本轮扫描确实读到了目录"才敢确认失效；
+	// 目录离线时同步会整轮跳过删除判定，也就不会误清。
+	if ds.Type == types.ConnectorTypeLocalFolder {
+		if purged, perr := s.purgeExpiredMissingLocalFolderKnowledge(ctx, ds, false); perr != nil {
+			logger.Warnf(ctx, "[local-folder] purge expired missing documents failed: %v", perr)
+		} else if purged > 0 {
+			logger.Infof(ctx, "[local-folder] purged %d expired missing document(s)", purged)
+		}
+	}
+
 	// Update cursor for next incremental sync
 	if nextCursor != nil {
 		cursorJSON, _ := nextCursor.ToJSON()
@@ -1187,6 +1207,11 @@ func (s *DataSourceService) setLocalFolderSourceMissing(
 	}
 	status := "enabled"
 	if missing {
+		// 只在"第一次确认缺失"时记起点：后续每轮同步重复确认不刷新它，
+		// 否则保留期会被永远推迟，失效文档永远清不掉。
+		if _, exists := meta[types.MetaKeyLocalFolderSourceMissing]; !exists {
+			meta[MetaKeyLocalFolderMissingSince] = time.Now().UTC().Format(time.RFC3339)
+		}
 		meta[types.MetaKeyLocalFolderSourceMissing] = "true"
 		status = "disabled"
 	} else {
@@ -1194,6 +1219,7 @@ func (s *DataSourceService) setLocalFolderSourceMissing(
 			return nil
 		}
 		delete(meta, types.MetaKeyLocalFolderSourceMissing)
+		delete(meta, MetaKeyLocalFolderMissingSince)
 	}
 	raw, err := json.Marshal(meta)
 	if err != nil {
@@ -1224,6 +1250,7 @@ func (s *DataSourceService) applyLocalFolderUpdate(
 	wasMissing := meta[types.MetaKeyLocalFolderSourceMissing] != nil
 	if wasMissing {
 		delete(meta, types.MetaKeyLocalFolderSourceMissing)
+		delete(meta, MetaKeyLocalFolderMissingSince)
 	}
 	raw, err := json.Marshal(meta)
 	if err != nil {
@@ -1407,119 +1434,12 @@ func (s *DataSourceService) adoptLocalFolderFile(
 	return true, nil
 }
 
-// adoptLocalFolderRename 识别"同一目录内改名"：旧相对路径已经从磁盘消失，
-// 新文件大小相同、位于同一父目录，且有且只有一条同根目录的旧文档行。
-// 命中时把旧行改指向新路径并按"更新"重解析，而不是把旧行标失效、再插一条新行。
-//
-// 只做同目录 + 同大小 + 唯一候选的保守匹配：没有内容哈希可比（旧文件已不在），
-// 放宽到跨目录或多候选会把它变成"猜"，宁可退化成删除 + 新增。
+// adoptLocalFolderRename 保留旧入口，实际识别逻辑见 datasource_local_folder_relocate.go。
+// 现在的范围已扩到跨目录移动、移动+改名与整目录移动，且重绑后不再重解析。
 func (s *DataSourceService) adoptLocalFolderRename(
 	ctx context.Context, ds *types.DataSource, item *types.FetchedItem, metadata map[string]string,
 ) (bool, error) {
-	if s.knowledgeService == nil || s.knowledgeService.GetRepository() == nil ||
-		ds == nil || item == nil || item.LocalPath == "" || item.LocalSize <= 0 ||
-		item.LocalModTime.IsZero() {
-		return false, nil
-	}
-	root := localFolderRootPath(ds)
-	if root == "" {
-		return false, nil
-	}
-	repo := s.knowledgeService.GetRepository()
-	candidates, err := repo.FindLocalFolderByRootAndSize(
-		ctx, ds.TenantID, ds.KnowledgeBaseID, root, item.LocalSize)
-	if err != nil {
-		return false, fmt.Errorf("look up rename candidates: %w", err)
-	}
-	newDir := path.Dir(item.LocalPath)
-	var chosen *types.Knowledge
-	var chosenMeta map[string]interface{}
-	for _, cand := range candidates {
-		if cand == nil || cand.ID == "" {
-			continue
-		}
-		oldDSID, oldRel, parseErr := filesvc.ParseLocalFolderPath(cand.FilePath)
-		if parseErr != nil || oldDSID != ds.ID || oldRel == item.LocalPath {
-			continue
-		}
-		// 只认同一父目录：跨目录的"删一个、加一个"更可能是两件不同的事。
-		if path.Dir(oldRel) != newDir {
-			continue
-		}
-		// 旧路径必须确实不在了，否则它只是另一份同名大小的文件。
-		if _, statErr := os.Stat(filepath.Join(root, filepath.FromSlash(oldRel))); statErr == nil {
-			continue
-		} else if !os.IsNotExist(statErr) {
-			continue
-		}
-		meta := map[string]interface{}{}
-		if len(cand.Metadata) > 0 {
-			_ = json.Unmarshal(cand.Metadata, &meta)
-		}
-		if ext, _ := meta["external_id"].(string); ext == "" || ext != oldRel {
-			continue
-		}
-		// 大小会撞车（同目录多份同大小文档），必须再对上登记时的 mtime：
-		// 改名不改 mtime，这条是"同一份文件"的硬证据；缺指纹的旧行不参与猜。
-		mod, _ := meta[types.MetaKeyLocalFolderModified].(string)
-		if mod == "" || mod != strconv.FormatInt(item.LocalModTime.UnixNano(), 10) {
-			continue
-		}
-		if chosen != nil {
-			// 仍有多个候选（同大小同 mtime 的副本），无法判断是谁改的名 → 不猜。
-			return false, nil
-		}
-		chosen, chosenMeta = cand, meta
-	}
-	if chosen == nil {
-		return false, nil
-	}
-
-	newPath, err := filesvc.BuildLocalFolderPath(ds.ID, item.LocalPath)
-	if err != nil {
-		return false, fmt.Errorf("build renamed local path: %w", err)
-	}
-	merged := chosenMeta
-	for k, v := range metadata {
-		merged[k] = v
-	}
-	wasMissing := merged[types.MetaKeyLocalFolderSourceMissing] != nil
-	delete(merged, types.MetaKeyLocalFolderSourceMissing)
-	wasMissing = wasMissing || merged[types.MetaKeyLocalFolderUnbound] != nil
-	delete(merged, types.MetaKeyLocalFolderUnbound)
-	raw, err := json.Marshal(merged)
-	if err != nil {
-		return false, fmt.Errorf("marshal renamed metadata: %w", err)
-	}
-	folderPath := ""
-	if newDir != "." && newDir != "/" {
-		folderPath = types.NormalizeKnowledgeFolderPath(newDir)
-	}
-	columns := map[string]interface{}{
-		"file_path":   newPath,
-		"file_hash":   calculateStr(newPath),
-		"file_size":   item.LocalSize,
-		"title":       item.FileName,
-		"file_name":   item.FileName,
-		"file_type":   getFileType(item.FileName),
-		"folder_path": folderPath,
-		"metadata":    types.JSON(raw),
-		"updated_at":  time.Now(),
-	}
-	if wasMissing {
-		columns["enable_status"] = "enabled"
-	}
-	if err := repo.UpdateKnowledgeColumns(ctx, chosen.ID, columns); err != nil {
-		return false, fmt.Errorf("re-point renamed local file: %w", err)
-	}
-	if _, err := s.knowledgeService.ReparseKnowledge(ctx, chosen.ID, nil); err != nil {
-		return true, fmt.Errorf("reparse renamed local file: %w", err)
-	}
-	logger.Infof(ctx,
-		"[local-folder] treated rename as update: knowledge %s %s -> %s",
-		chosen.ID, chosen.FilePath, item.LocalPath)
-	s.sweepStaleSubtree(ctx, ds, item)
-	return true, nil
+	return s.adoptLocalFolderRelocation(ctx, ds, item, metadata)
 }
 
 // markLocalFolderDocsUnbound 在解绑本地目录数据源后，给仍指向它的文档行打标记。
@@ -1606,14 +1526,24 @@ func (s *DataSourceService) backfillLocalFolderFingerprints(ctx context.Context,
 		if len(row.Metadata) > 0 {
 			_ = json.Unmarshal(row.Metadata, &meta)
 		}
-		if mod, _ := meta[types.MetaKeyLocalFolderModified].(string); mod != "" {
+		if mod, _ := meta[types.MetaKeyLocalFolderModified].(string); mod != "" &&
+			meta[types.MetaKeyLocalFolderContentFP] != nil {
 			continue
 		}
 		info, statErr := os.Stat(filepath.Join(root, filepath.FromSlash(rel)))
 		if statErr != nil || info.IsDir() {
 			continue
 		}
-		meta[types.MetaKeyLocalFolderModified] = strconv.FormatInt(info.ModTime().UnixNano(), 10)
+		if mod, _ := meta[types.MetaKeyLocalFolderModified].(string); mod == "" {
+			meta[types.MetaKeyLocalFolderModified] = strconv.FormatInt(info.ModTime().UnixNano(), 10)
+		}
+		if _, ok := meta[types.MetaKeyLocalFolderContentFP]; !ok {
+			fp, fpErr := localFolderContentFingerprint(root, rel)
+			if fpErr != nil || fp == "" {
+				continue
+			}
+			meta[types.MetaKeyLocalFolderContentFP] = fp
+		}
 		raw, marshalErr := json.Marshal(meta)
 		if marshalErr != nil {
 			continue
@@ -2457,9 +2387,13 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 		"datasource_id":      ds.ID,
 	}
 	// [local-folder] 二开：记下登记时的根目录，供"解绑后重新绑定同一目录"认领遗留文档。
+	// 同时登记内容指纹：它让"移动 + 改名"在旧文件名对不上时仍能证明是同一份文件。
 	if item.LocalPath != "" {
 		if root := localFolderRootPath(ds); root != "" {
 			metadata[types.MetaKeyLocalFolderRoot] = root
+			if fp, fpErr := localFolderContentFingerprint(root, item.LocalPath); fpErr == nil && fp != "" {
+				metadata[types.MetaKeyLocalFolderContentFP] = fp
+			}
 		}
 	}
 	// The source system's own last-modified time, when the connector supplied
@@ -2538,7 +2472,14 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 	// read-only reference instead of copying the file into storage, so the
 	// document tracks the original file in place (same name, same location).
 	if item.LocalPath != "" {
-		// [local-folder] 二开：先尝试"认领"被解绑数据源留下的同路径文档行。
+		// [local-folder] 二开：用户此前从界面移除过这份文件（软删行留了墓碑），
+	// 内容没变就不再登记回来；内容变了则丢墓碑按新文件重建。
+	if skipped, skipErr := s.skipUserRemovedLocalFolderDoc(ctx, ds, item); skipErr != nil {
+		return false, skipErr
+	} else if skipped {
+		return false, nil
+	}
+	// [local-folder] 二开：先尝试"认领"被解绑数据源留下的同路径文档行。
 		// 解绑默认保留索引，重新绑定同一目录时若直接登记会再插一份，列表与统计翻倍，
 		// 旧行还会因为指向已删数据源而打不开。认领把旧行改指向新数据源，按更新处理。
 		if adopted, adoptErr := s.adoptLocalFolderFile(ctx, ds, item, metadata); adoptErr != nil {

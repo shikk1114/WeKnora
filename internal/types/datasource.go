@@ -517,6 +517,16 @@ const MetaKeyLocalFolderRoot = "local_folder_root"
 // 只比大小不够——同一目录里同大小的文件很容易有多份。
 const MetaKeyLocalFolderModified = "local_modified"
 
+// [local-folder] 二开：登记时记下内容指纹（大小 + 首尾各 4KB 的 SHA-256 前缀）。
+// "移动 + 改名"时旧文件名已经对不上，只能靠它证明新路径就是原来那份文件；
+// 没有指纹的旧行不参与这类匹配，宁可退化为删 + 新建。
+const MetaKeyLocalFolderContentFP = "local_content_fp"
+
+// [local-folder] 二开：用户在界面上把文档从知识库移除、但磁盘文件保留时打的墓碑标记。
+// 软删行保留这个标记，同步遇到同路径同内容的文件就不再重新登记回来；
+// 文件大小或修改时间变了，说明是"另一份内容"，放弃墓碑、按新文件重建。
+const MetaKeyLocalFolderUserRemoved = "local_folder_user_removed"
+
 // [local-folder] 二开：目录被解绑后给遗留文档行打的标记。
 // 文档与索引都保留，但原文件已无法访问；重绑同一目录并认领时清除。
 const MetaKeyLocalFolderUnbound = "local_folder_unbound"

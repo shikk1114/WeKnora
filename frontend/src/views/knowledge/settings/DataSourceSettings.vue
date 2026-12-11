@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
-import { MessagePlugin } from 'tdesign-vue-next'
+import { MessagePlugin, DialogPlugin } from 'tdesign-vue-next'
 import { useI18n } from 'vue-i18n'
 import { useConnectorLabel } from '@/composables/useConnectorLabel'
 import {
   listDataSources,
   deleteDataSource,
   triggerSync,
+  purgeMissingDocuments,
   pauseDataSource,
   resumeDataSource,
   type DataSource,
@@ -118,6 +119,38 @@ async function handleSync(ds: DataSource) {
     schedulePolling()
   } catch (e: any) {
     MessagePlugin.error(e?.message || e?.error || t('datasource.syncFailed'))
+  }
+}
+
+async function handlePurgeMissing(ds: DataSource) {
+  try {
+    const preview: any = await purgeMissingDocuments(ds.id, true)
+    const count = Number(preview?.purged || 0)
+    if (!count) {
+      MessagePlugin.info(t('datasource.localFolder.purgeMissingNone'))
+      return
+    }
+    const dialog = DialogPlugin.confirm({
+      header: t('datasource.localFolder.purgeMissing'),
+      body: `${t('datasource.localFolder.purgeMissingConfirm')}（${count}）`,
+      confirmBtn: { content: t('datasource.localFolder.purgeMissing'), theme: 'danger' },
+      onConfirm: async () => {
+        dialog.destroy()
+        try {
+          const res: any = await purgeMissingDocuments(ds.id, false)
+          MessagePlugin.success(
+            t('datasource.localFolder.purgeMissingDone', { count: Number(res?.purged || 0) }),
+          )
+          loadList()
+        } catch (e: any) {
+          MessagePlugin.error(e?.message || e?.error || t('datasource.syncFailed'))
+        }
+      },
+    })
+  } catch (e: any) {
+    MessagePlugin.error(
+      t('datasource.localFolder.purgeMissingDryRunFail', { error: e?.message || e?.error || '' }),
+    )
   }
 }
 
@@ -273,6 +306,13 @@ onBeforeUnmount(stopPolling)
                       </t-dropdown-item>
                       <t-dropdown-item @click="openLogs(ds)">
                         <t-icon name="root-list" /> {{ t('datasource.logs') }}
+                      </t-dropdown-item>
+                      <t-dropdown-item
+                        v-if="canManageDataSource && ds.type === 'local_folder'"
+                        :disabled="isSyncRunning(ds)"
+                        @click="handlePurgeMissing(ds)"
+                      >
+                        <t-icon name="delete" /> {{ t('datasource.localFolder.purgeMissing') }}
                       </t-dropdown-item>
                       <t-dropdown-item
                         v-if="canManageDataSource && ds.status === 'active'"

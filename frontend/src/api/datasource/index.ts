@@ -150,6 +150,11 @@ export function triggerSync(id: string) {
   return post(`/api/v1/datasource/${id}/sync`, {})
 }
 
+// [local-folder] 二开：立即清理超过保留期的失效文档；dryRun 只统计数量。
+export function purgeMissingDocuments(id: string, dryRun = false) {
+  return post(`/api/v1/datasource/${id}/purge-missing`, { dry_run: dryRun })
+}
+
 export function pauseDataSource(id: string) {
   return post(`/api/v1/datasource/${id}/pause`, {})
 }

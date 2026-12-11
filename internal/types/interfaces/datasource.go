@@ -65,6 +65,10 @@ type DataSourceService interface {
 	// ManualSync triggers an immediate sync for a data source
 	ManualSync(ctx context.Context, dsID string) (*types.SyncLog, error)
 
+	// PurgeMissingLocalFolderDocuments 立即清理已超过保留期的失效文档（本地目录数据源）。
+	// dryRun=true 只统计不删除。返回受影响文档数。
+	PurgeMissingLocalFolderDocuments(ctx context.Context, dsID string, dryRun bool) (int, error)
+
 	// PauseDataSource pauses a data source's scheduled syncs
 	PauseDataSource(ctx context.Context, id string) error
 

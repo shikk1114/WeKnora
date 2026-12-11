@@ -1748,9 +1748,10 @@ const closeCardMoreMenu = (index: number) => {
   moreIndex.value = -1;
 };
 
-const confirmDeleteKnowledge = (index: number, item: KnowledgeCard) => {
+const confirmDeleteKnowledge = (index: number, item: KnowledgeCard, options?: { deleteSourceFiles?: boolean }) => {
   closeCardMoreMenu(index);
-  void deleteKnowledgeDocuments([item.id], () => delKnowledgeDetails(item.id), false);
+  const apiOptions = options?.deleteSourceFiles ? { delete_source_files: true } : undefined;
+  void deleteKnowledgeDocuments([item.id], () => delKnowledgeDetails(item.id, apiOptions), false);
 };
 
 const onReparseMenuClick = (index: number, item: KnowledgeCard) => {
@@ -2450,6 +2451,7 @@ const downloadKnowledge = async (item: KnowledgeCard) => {
 const handleCardAction = (
   action: 'download' | 'edit' | 'reparse' | 'cancel-parse' | 'move' | 'move-folder' | 'delete' | 'view-trace' | 'batch-manage',
   item: KnowledgeCard,
+  options?: { deleteSourceFiles?: boolean },
 ) => {
   const idx = (cardList.value || []).findIndex((i: KnowledgeCard) => i.id === item.id);
   if (action === 'download') return downloadKnowledge(item);
@@ -2460,7 +2462,7 @@ const handleCardAction = (
   }
   if (action === 'cancel-parse') return confirmCancelParseKnowledge(item);
   if (action === 'move') return handleMoveKnowledge(item);
-  if (action === 'delete') return confirmDeleteKnowledge(idx, item);
+  if (action === 'delete') return confirmDeleteKnowledge(idx, item, options);
   if (action === 'view-trace') return handleViewTrace(idx, item);
   if (action === 'batch-manage') return handleEnterBatchFromCard(item);
 };
@@ -2469,6 +2471,7 @@ const handleCardAction = (
 const handleListAction = (
   action: 'download' | 'edit' | 'reparse' | 'cancel-parse' | 'move' | 'move-folder' | 'delete' | 'view-trace' | 'batch-manage',
   item: KnowledgeCard,
+  options?: { deleteSourceFiles?: boolean },
 ) => {
   const idx = (cardList.value || []).findIndex((i: KnowledgeCard) => i.id === item.id);
   if (action === 'download') return downloadKnowledge(item);
@@ -2476,7 +2479,7 @@ const handleListAction = (
   if (action === 'reparse') return confirmRebuildKnowledge(idx, item);
   if (action === 'cancel-parse') return confirmCancelParseKnowledge(item);
   if (action === 'move') return handleMoveKnowledge(item);
-  if (action === 'delete') return confirmDeleteKnowledge(idx, item);
+  if (action === 'delete') return confirmDeleteKnowledge(idx, item, options);
   if (action === 'view-trace') return handleViewTrace(idx, item);
   if (action === 'batch-manage') return handleEnterBatchFromCard(item);
 };
@@ -2828,7 +2831,7 @@ const handleKBEditorSuccess = (kbIdValue: string) => {
                     @move-to-folder="(item: any, path: string) => moveKnowledgeIntoFolder([item.id], path)"
                     @toggle-checkbox="onCardGridCheckboxChange"
                     @menu-visible-change="(visible: boolean, item: any) => onCardMoreVisibleChange(visible, item)"
-                    @action="(action: any, item: any) => handleCardAction(action, item)"
+                    @action="(action: any, item: any, opts?: any) => handleCardAction(action, item, opts)"
                     @tags-changed="onTagCatalogChanged"
                     @move-select-target="(kb: any) => handleMoveSelectTarget(kb)"
                     @move-back="handleMoveBack"
@@ -2852,7 +2855,7 @@ const handleKBEditorSuccess = (kbIdValue: string) => {
                     @open-folder="handleFolderSelect"
                     @move-to-folder="(item: any, path: string) => moveKnowledgeIntoFolder([item.id], path)"
                     @open="(item: any) => openKnowledgeItem(item)" @toggle-row="toggleSelectRow"
-                    @toggle-all="toggleSelectAll" @action="(action: any, item: any) => handleListAction(action, item)"
+                    @toggle-all="toggleSelectAll" @action="(action: any, item: any, opts?: any) => handleListAction(action, item, opts)"
                     @probe-trace="(item: any) => probeTraceAvailable(item)"
                     @tags-changed="onTagCatalogChanged"
                     @move-select-target="(kb: any) => handleMoveSelectTarget(kb)"

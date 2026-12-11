@@ -639,6 +639,20 @@ func (r *knowledgeRepository) UpdateKnowledgeColumns(
 	return r.db.WithContext(ctx).Model(&types.Knowledge{}).Where("id = ?", id).Updates(values).Error
 }
 
+// UpdateArchivedLocalFolderKnowledgeColumns 绕过软删过滤更新指定行，供本地目录文档
+// 归档后回写 local_folder_user_removed 墓碑标记（此时行已被软删）。
+func (r *knowledgeRepository) UpdateArchivedLocalFolderKnowledgeColumns(
+	ctx context.Context,
+	id string,
+	values map[string]interface{},
+) error {
+	if len(values) == 0 {
+		return nil
+	}
+	return r.db.WithContext(ctx).Unscoped().Model(&types.Knowledge{}).
+		Where("id = ?", id).Updates(values).Error
+}
+
 // UpdateActiveDeletingKnowledgeColumns only touches rows that are still visible
 // to normal queries and have not moved out of the transient deleting state.
 func (r *knowledgeRepository) UpdateActiveDeletingKnowledgeColumns(
@@ -974,6 +988,29 @@ func (r *knowledgeRepository) FindByDataSourceExternalID(
 	err := r.db.WithContext(ctx).
 		Where("tenant_id = ? AND knowledge_base_id = ? AND deleted_at IS NULL", tenantID, kbID).
 		Where("metadata->>'datasource_id' = ? AND metadata->>'external_id' = ?", dataSourceID, externalID).
+		First(&knowledge).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &knowledge, nil
+}
+
+// FindArchivedLocalFolderDoc 找到"用户在界面上从知识库移除、但磁盘文件还在"的软删行。
+// 同步据此不把同一份文件重新登记回来；文件内容变了才放弃这条墓碑、按新文件重建。
+func (r *knowledgeRepository) FindArchivedLocalFolderDoc(
+	ctx context.Context,
+	tenantID uint64,
+	kbID, dataSourceID, externalID string,
+) (*types.Knowledge, error) {
+	var knowledge types.Knowledge
+	err := r.db.WithContext(ctx).Unscoped().
+		Where("tenant_id = ? AND knowledge_base_id = ? AND deleted_at IS NOT NULL", tenantID, kbID).
+		Where("metadata->>'datasource_id' = ? AND metadata->>'external_id' = ?", dataSourceID, externalID).
+		Where("metadata->>'local_folder_user_removed' = ?", "true").
+		Order("deleted_at DESC").
 		First(&knowledge).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {

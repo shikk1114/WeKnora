@@ -330,6 +330,13 @@ type KnowledgeRepository interface {
 	// statement so callers that flip several related fields (e.g. parse_status +
 	// error_message) cannot leave the row in a half-updated state.
 	UpdateKnowledgeColumns(ctx context.Context, id string, values map[string]interface{}) error
+	// UpdateArchivedLocalFolderKnowledgeColumns 与 UpdateKnowledgeColumns 相同，但会
+	// 绕过软删过滤，用于给"已归档（软删）"的本地目录文档回写墓碑标记。
+	UpdateArchivedLocalFolderKnowledgeColumns(
+		ctx context.Context,
+		id string,
+		values map[string]interface{},
+	) error
 	// UpdateActiveDeletingKnowledgeColumns updates an active, non-deleted knowledge row
 	// only when it is still in the transient deleting state.
 	UpdateActiveDeletingKnowledgeColumns(
@@ -379,6 +386,11 @@ type KnowledgeRepository interface {
 	// FindByDataSourceExternalID finds a knowledge item owned by one data source
 	// and identified by the source's external item ID.
 	FindByDataSourceExternalID(
+		ctx context.Context, tenantID uint64, kbID, dataSourceID, externalID string,
+	) (*types.Knowledge, error)
+	// FindArchivedLocalFolderDoc finds a soft-deleted local-folder document the
+	// user removed in the UI while the file still exists on disk.
+	FindArchivedLocalFolderDoc(
 		ctx context.Context, tenantID uint64, kbID, dataSourceID, externalID string,
 	) (*types.Knowledge, error)
 	// HardDeleteKnowledge physically removes a row after DeleteKnowledge's soft-delete

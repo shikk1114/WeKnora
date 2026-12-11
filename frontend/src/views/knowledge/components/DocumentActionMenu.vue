@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
 
 interface KnowledgeItem {
   id: string;
@@ -7,6 +7,7 @@ interface KnowledgeItem {
   title?: string;
   type?: string;
   parse_status?: string;
+  metadata?: Record<string, any> | null;
 }
 
 const props = defineProps<{
@@ -27,7 +28,7 @@ const emit = defineEmits<{
   (e: 'move'): void;
   (e: 'move-folder'): void;
   (e: 'batch-manage'): void;
-  (e: 'delete'): void;
+  (e: 'delete', options?: { deleteSourceFiles: boolean }): void;
 }>();
 
 
@@ -38,6 +39,27 @@ const isParseInFlight = computed(() =>
 );
 
 const fileName = computed(() => props.item.file_name || props.item.title || props.item.id);
+
+// [local-folder] 二开：本地目录文档的"文件夹"由磁盘决定，Web 上移动会被下一轮扫描覆盖，
+// 因此移动入口置灰并给出提示；删除时要让用户明确选择"只移除索引"还是"连磁盘文件一起移入回收站"。
+const isLocalFolder = computed(() => {
+  const meta = props.item.metadata as Record<string, any> | undefined;
+  const channel = meta?.channel;
+  return (channel === true ? 'true' : String(channel ?? '')) === 'local_folder';
+});
+
+const deleteDialogVisible = ref(false);
+const deleteSourceFiles = ref(false);
+
+const openDeleteDialog = () => {
+  deleteSourceFiles.value = false;
+  deleteDialogVisible.value = true;
+};
+
+const confirmLocalDelete = () => {
+  deleteDialogVisible.value = false;
+  emit('delete', { deleteSourceFiles: deleteSourceFiles.value });
+};
 </script>
 
 <template>
@@ -94,13 +116,21 @@ const fileName = computed(() => props.item.file_name || props.item.title || prop
   </t-popconfirm>
 
   <!-- 移动到目录 -->
-  <div v-if="canMutateKnowledge" class="doc-action-menu-item" @click.stop="emit('move-folder')">
+  <div v-if="canMutateKnowledge && !isLocalFolder" class="doc-action-menu-item" @click.stop="emit('move-folder')">
+    <t-icon class="icon" name="folder" />
+    <span>{{ $t('knowledgeBase.moveToFolder.action') }}</span>
+  </div>
+  <div v-else-if="canMutateKnowledge && isLocalFolder" class="doc-action-menu-item is-disabled" :title="$t('knowledgeBase.localMoveBlockedHint')">
     <t-icon class="icon" name="folder" />
     <span>{{ $t('knowledgeBase.moveToFolder.action') }}</span>
   </div>
 
   <!-- 移动到其他知识库 -->
-  <div v-if="canMutateKnowledge" class="doc-action-menu-item" @click.stop="emit('move')">
+  <div v-if="canMutateKnowledge && !isLocalFolder" class="doc-action-menu-item" @click.stop="emit('move')">
+    <t-icon class="icon" name="swap" />
+    <span>{{ $t('knowledgeBase.moveDocument') }}</span>
+  </div>
+  <div v-else-if="canMutateKnowledge && isLocalFolder" class="doc-action-menu-item is-disabled" :title="$t('knowledgeBase.localMoveBlockedHint')">
     <t-icon class="icon" name="swap" />
     <span>{{ $t('knowledgeBase.moveDocument') }}</span>
   </div>
@@ -111,17 +141,37 @@ const fileName = computed(() => props.item.file_name || props.item.title || prop
     <span>{{ $t('menu.batchManage') }}</span>
   </div>
 
-  <!-- 删除文档 -->
-  <t-popconfirm theme="warning"
+  <!-- 删除文档：本地目录文档弹二次确认框，可选择是否连同磁盘文件移入回收站 -->
+  <div v-if="isLocalFolder" class="doc-action-menu-item danger" @click.stop="openDeleteDialog">
+    <t-icon class="icon" name="delete" />
+    <span>{{ $t('knowledgeBase.deleteDocument') }}</span>
+  </div>
+  <t-popconfirm v-else theme="warning"
     :content="$t('knowledgeBase.confirmDeleteDocument', { fileName })"
     :confirm-btn="{ content: $t('knowledgeBase.confirmDelete'), theme: 'danger' }"
     :cancel-btn="{ content: $t('common.cancel') }" placement="left"
-    @confirm="emit('delete')">
+    @confirm="emit('delete', { deleteSourceFiles: false })">
     <div class="doc-action-menu-item danger" @click.stop>
       <t-icon class="icon" name="delete" />
       <span>{{ $t('knowledgeBase.deleteDocument') }}</span>
     </div>
   </t-popconfirm>
+
+  <t-dialog
+    v-model:visible="deleteDialogVisible"
+    :header="$t('knowledgeBase.localDeleteTitle')"
+    :confirm-btn="{ content: $t('knowledgeBase.confirmDelete'), theme: 'danger' }"
+    :cancel-btn="{ content: $t('common.cancel') }"
+    placement="center"
+    width="440px"
+    @confirm="confirmLocalDelete"
+  >
+    <p class="local-delete-body">{{ $t('knowledgeBase.localDeleteBody', { fileName }) }}</p>
+    <t-checkbox v-model="deleteSourceFiles">
+      {{ $t('knowledgeBase.localDeleteTrashOption') }}
+    </t-checkbox>
+    <p class="local-delete-hint">{{ $t('knowledgeBase.localDeleteHint') }}</p>
+  </t-dialog>
 </template>
 
 <style scoped lang="less">
@@ -189,5 +239,30 @@ const fileName = computed(() => props.item.file_name || props.item.title || prop
       background: var(--td-error-color-2);
     }
   }
+
+  &.is-disabled {
+    color: var(--td-text-color-placeholder);
+    cursor: not-allowed;
+
+    .icon {
+      color: var(--td-text-color-placeholder);
+    }
+
+    &:hover,
+    &:active {
+      background: transparent;
+    }
+  }
+}
+
+.local-delete-body {
+  margin: 0 0 12px;
+  color: var(--td-text-color-primary);
+}
+
+.local-delete-hint {
+  margin: 8px 0 0;
+  font-size: var(--app-text-sm);
+  color: var(--td-text-color-secondary);
 }
 </style>

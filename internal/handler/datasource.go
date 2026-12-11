@@ -468,6 +468,44 @@ func (h *DataSourceHandler) ManualSync(c *gin.Context) {
 	c.JSON(http.StatusOK, syncLog)
 }
 
+// PurgeMissingDocumentsRequest 是"清理失效文档"的请求体。
+type PurgeMissingDocumentsRequest struct {
+	// DryRun 只统计到期数量，不执行删除（界面用于二次确认前预览）。
+	DryRun bool `json:"dry_run"`
+}
+
+// PurgeMissingDocuments godoc
+// @Summary 清理失效文档
+// @Description 立即清理本地目录数据源下已超过保留期的失效文档（含切片/向量/图谱/统计）。
+// @Tags DataSource
+// @Param id path string true "Data source ID" extensions(x-agent=data_source_id)
+// @Param request body PurgeMissingDocumentsRequest false "请求体"
+// @Success 200 {object} map[string]interface{}
+// @Router /datasource/{id}/purge-missing [post]
+func (h *DataSourceHandler) PurgeMissingDocuments(c *gin.Context) {
+	ctx := c.Request.Context()
+	tenantID := h.getTenantID(c)
+	if tenantID == 0 {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	id := c.Param("id")
+	if _, status, msg := h.getOwnedDataSource(ctx, tenantID, id); status != http.StatusOK {
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	var req PurgeMissingDocumentsRequest
+	if c.Request.ContentLength > 0 {
+		_ = c.ShouldBindJSON(&req)
+	}
+	purged, err := h.service.PurgeMissingLocalFolderDocuments(ctx, id, req.DryRun)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "purged": purged, "dry_run": req.DryRun})
+}
+
 // PauseDataSource godoc
 // @Summary 暂停数据源同步
 // @Description Pause a data source's scheduled syncs

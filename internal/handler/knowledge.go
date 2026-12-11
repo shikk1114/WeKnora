@@ -27,6 +27,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/Tencent/WeKnora/internal/utils"
 	secutils "github.com/Tencent/WeKnora/internal/utils"
+	"github.com/Tencent/WeKnora/internal/utils/trash"
 	"github.com/gin-gonic/gin"
 	"github.com/hibiken/asynq"
 )
@@ -1648,6 +1649,22 @@ func (h *KnowledgeHandler) MoveKnowledgeToFolder(c *gin.Context) {
 		return
 	}
 
+	// [local-folder] 二开：本地目录文档的"文件夹"由磁盘目录推导，界面移动只会改
+	// 数据库里的归档字段，下一轮扫描会把磁盘路径写回来，形成"移动后又自己跳回去"的错觉。
+	// 因此明确拒绝，并提示去文件管理器操作。
+	docs, batchErr := h.kgService.GetKnowledgeBatchWithSharedAccess(ctx, effectiveTenantID, ids)
+	if batchErr != nil {
+		c.Error(errors.NewInternalServerError(batchErr.Error()))
+		return
+	}
+	for _, doc := range docs {
+		if _, isLocal := localFolderDocMeta(doc); isLocal {
+			c.Error(errors.NewConflictError(
+				"本地目录数据源的文档归档由磁盘目录决定，无法在 Web 上移动；请先在文件管理器中移动或重命名文件，下一轮同步会自动跟随。"))
+			return
+		}
+	}
+
 	affected, err := h.kgService.MoveKnowledgeToFolder(ctx, kbID, ids, req.FolderPath)
 	if err != nil {
 		if appErr, ok := errors.IsAppError(err); ok {
@@ -1801,6 +1818,76 @@ func (h *KnowledgeHandler) requireKnowledgeInKB(
 	return nil
 }
 
+// [local-folder] 二开：本地目录文档的删除/移动语义辅助函数。
+
+// localFolderDocMeta 返回本地目录文档的 metadata；第二个返回值表示是否属于本地目录数据源。
+func localFolderDocMeta(knowledge *types.Knowledge) (map[string]interface{}, bool) {
+	if knowledge == nil || len(knowledge.Metadata) == 0 {
+		return nil, false
+	}
+	meta := map[string]interface{}{}
+	if err := json.Unmarshal(knowledge.Metadata, &meta); err != nil {
+		return nil, false
+	}
+	if fmt.Sprintf("%v", meta["channel"]) != types.ConnectorTypeLocalFolder {
+		return nil, false
+	}
+	return meta, true
+}
+
+// localFolderSourcePath 由 doc metadata 还原磁盘上的绝对路径，并校验它确实在该数据源根目录内。
+func localFolderSourcePath(meta map[string]interface{}) (string, error) {
+	root, _ := meta["local_folder_root"].(string)
+	rel, _ := meta["local_path"].(string)
+	if strings.TrimSpace(root) == "" || strings.TrimSpace(rel) == "" {
+		return "", fmt.Errorf("本地目录文档缺少根目录或相对路径")
+	}
+	rootAbs, err := filepath.Abs(filepath.FromSlash(root))
+	if err != nil {
+		return "", fmt.Errorf("解析根目录失败: %w", err)
+	}
+	abs, err := filepath.Abs(filepath.Join(rootAbs, filepath.FromSlash(rel)))
+	if err != nil {
+		return "", fmt.Errorf("解析文件路径失败: %w", err)
+	}
+	// 只允许操作根目录内的文件，防止 metadata 被篡改后越界删除。
+	// Win 下路径大小写不敏感，统一转小写比较。
+	rootClean := filepath.Clean(rootAbs)
+	absClean := filepath.Clean(abs)
+	if !strings.HasPrefix(strings.ToLower(absClean), strings.ToLower(rootClean)+string(os.PathSeparator)) &&
+		!strings.EqualFold(absClean, rootClean) {
+		return "", fmt.Errorf("文件路径不在数据源根目录内")
+	}
+	return absClean, nil
+}
+
+// archiveLocalFolderDoc 把"仅从知识库移除"落地为墓碑：
+// 清理切片/向量/图谱（软删），再写墓碑标记，避免下一轮同步把文件重新登记回来。
+func (h *KnowledgeHandler) archiveLocalFolderDoc(ctx context.Context, knowledge *types.Knowledge) error {
+	if err := h.kgService.DeleteKnowledge(ctx, knowledge.ID); err != nil {
+		return fmt.Errorf("清理文档失败: %w", err)
+	}
+	meta := map[string]interface{}{}
+	if len(knowledge.Metadata) > 0 {
+		_ = json.Unmarshal(knowledge.Metadata, &meta)
+	}
+	meta[types.MetaKeyLocalFolderUserRemoved] = "true"
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	return h.kgService.GetRepository().UpdateArchivedLocalFolderKnowledgeColumns(ctx, knowledge.ID, map[string]interface{}{
+		"metadata":   types.JSON(raw),
+		"updated_at": time.Now(),
+	})
+}
+
+// deleteKnowledgeRequest 是单条删除的可选请求体。
+// 仅对本地目录文档生效：缺省/false = 只从知识库移除；true = 同时把磁盘文件移入回收站。
+type deleteKnowledgeRequest struct {
+	DeleteSourceFiles bool `json:"delete_source_files"`
+}
+
 // DeleteKnowledge godoc
 // @Summary      删除知识
 // @Description  根据ID异步删除知识条目。请求会被入队到与批量删除相同的异步管道（asynq）；
@@ -1839,6 +1926,42 @@ func (h *KnowledgeHandler) DeleteKnowledge(c *gin.Context) {
 	if err := access.RejectMovingKnowledge(knowledge); err != nil {
 		_ = c.Error(err)
 		return
+	}
+
+	// [local-folder] 二开：删除的两种语义由请求体决定。
+	// delete_source_files=true → 先把磁盘文件移入系统回收站，再走标准删除；
+	// false/缺省 → 仅从知识库移除，并留墓碑，避免下一轮同步又登记回来。
+	var deleteOpts deleteKnowledgeRequest
+	if c.Request.ContentLength > 0 {
+		_ = c.ShouldBindJSON(&deleteOpts)
+	}
+	if meta, isLocal := localFolderDocMeta(knowledge); isLocal {
+		if deleteOpts.DeleteSourceFiles {
+			sourcePath, pathErr := localFolderSourcePath(meta)
+			if pathErr != nil {
+				c.Error(errors.NewBadRequestError(pathErr.Error()))
+				return
+			}
+			if trashErr := trash.Move(sourcePath); trashErr != nil {
+				logger.Errorf(ctx, "[local-folder] move %s to recycle bin failed: %v", sourcePath, trashErr)
+				c.Error(errors.NewBadRequestError(
+					"移入回收站失败，请改用\"仅从知识库移除\"或在文件管理器中手动删除：" + trashErr.Error()))
+				return
+			}
+			logger.Infof(ctx, "[local-folder] moved %s to recycle bin", sourcePath)
+		} else {
+			if archErr := h.archiveLocalFolderDoc(effCtx, knowledge); archErr != nil {
+				logger.Errorf(ctx, "[local-folder] archive removed document failed: %v", archErr)
+				c.Error(errors.NewInternalServerError(archErr.Error()))
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{
+				"success":  true,
+				"message":  "Document removed from knowledge base; source file kept",
+				"archived": true,
+			})
+			return
+		}
 	}
 
 	// Reuse the batch async pipeline so single-item delete shares the same
@@ -1949,6 +2072,13 @@ func (h *KnowledgeHandler) BatchDeleteKnowledge(c *gin.Context) {
 			c.Error(errors.NewBadRequestError(
 				fmt.Sprintf("Knowledge %s does not belong to knowledge base %s",
 					secutils.SanitizeForLog(k.ID), secutils.SanitizeForLog(kbID))))
+			return
+		}
+		// [local-folder] 二开：删除本地目录文档需要逐条选择"仅移除/移入回收站"，
+		// 批量接口无法表达这个选择，直接拒绝而不是替用户默认决定。
+		if _, isLocal := localFolderDocMeta(k); isLocal {
+			c.Error(errors.NewBadRequestError(
+				"本地目录文档需要逐条删除以选择\"仅从知识库移除\"或\"移入回收站\"，不支持批量删除。"))
 			return
 		}
 	}

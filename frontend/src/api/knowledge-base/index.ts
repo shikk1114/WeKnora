@@ -641,8 +641,9 @@ export function getKnowledgeSpans(id: string, attempt?: number) {
   return get(`/api/v1/knowledge/${id}/spans${qs}`);
 }
 
-export function delKnowledgeDetails(id: string) {
-  return del(`/api/v1/knowledge/${id}`);
+export function delKnowledgeDetails(id: string, options?: { delete_source_files?: boolean }) {
+  // [local-folder] 二开：body 决定删除语义——缺省只移除知识库记录；true 时后端把磁盘文件移入回收站。
+  return del(`/api/v1/knowledge/${id}`, options);
 }
 
 // 批量删除（同一知识库内）。后端会校验所有 id 隶属于 kb_id 且具有编辑权限。
