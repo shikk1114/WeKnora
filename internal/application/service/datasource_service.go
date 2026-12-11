@@ -107,6 +107,10 @@ func (s *DataSourceService) CreateDataSource(ctx context.Context, ds *types.Data
 	if err := s.checkLocalFolderBinding(ctx, ds); err != nil {
 		return nil, err
 	}
+	// [local-folder] 二开：同一租户内根目录不能互相包含，否则同一文件会被两个库重复入库。
+	if err := s.checkLocalFolderRootOverlap(ctx, ds); err != nil {
+		return nil, err
+	}
 
 	// Validate configuration
 	if cfg, err := ds.ParseConfig(); err == nil && cfg != nil {
@@ -2129,6 +2133,15 @@ func (s *DataSourceService) processSyncStreaming(
 		if result.DeletionFailed > 0 {
 			errMsg += fmt.Sprintf("; %d deletion failure(s) will only retry on the next full sync", result.DeletionFailed)
 		}
+	}
+	// [local-folder] 二开：扫描时被跳过的无权限目录/超长路径属于"没同步完整"，
+	// 以前只在内部计数里躺着，用户看不到原因。这里提升为部分成功并写明路径样例。
+	if warnings := localFolderCursorWarnings(nextCursor); len(warnings) > 0 {
+		status = types.SyncLogStatusPartial
+		if errMsg != "" {
+			errMsg += "; "
+		}
+		errMsg += strings.Join(warnings, "; ")
 	}
 	if err := s.updateSyncRunResult(ctx, ds, syncLog, result, resultJSON, status, errMsg, wasPaused); err != nil {
 		return err

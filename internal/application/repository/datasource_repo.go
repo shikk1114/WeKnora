@@ -78,6 +78,26 @@ func (r *DataSourceRepository) FindByKnowledgeBase(ctx context.Context, kbID str
 	return dataSources, nil
 }
 
+// FindLocalFolderByTenant lists the tenant's local-folder data sources so the
+// service can reject a bind root that overlaps an existing one.
+func (r *DataSourceRepository) FindLocalFolderByTenant(
+	ctx context.Context, tenantID uint64,
+) ([]*types.DataSource, error) {
+	if tenantID == 0 {
+		return nil, errors.New("tenant id is empty")
+	}
+	var dataSources []*types.DataSource
+	if err := r.db.WithContext(ctx).
+		Where("tenant_id = ?", tenantID).
+		Where("type = ?", types.ConnectorTypeLocalFolder).
+		Where("deleted_at IS NULL").
+		Order("created_at DESC").
+		Find(&dataSources).Error; err != nil {
+		return nil, err
+	}
+	return dataSources, nil
+}
+
 // Update updates an existing data source
 func (r *DataSourceRepository) Update(ctx context.Context, ds *types.DataSource) error {
 	if ds == nil {

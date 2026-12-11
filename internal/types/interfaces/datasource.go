@@ -86,8 +86,7 @@ type DataSourceService interface {
 }
 
 // DataSourceRepository defines database access patterns for data sources
-type DataSourceRepository interface {
-	// Create inserts a new data source record
+type DataSourceRepository interface {	// Create inserts a new data source record
 	Create(ctx context.Context, ds *types.DataSource) error
 
 	// FindByID retrieves a data source by ID
@@ -114,6 +113,13 @@ type DataSourceRepository interface {
 
 	// FindActive retrieves all active data sources (used for scheduling)
 	FindActive(ctx context.Context) ([]*types.DataSource, error)
+}
+
+// LocalFolderRootLister 是可选能力：仓储能列出同一租户下所有本地目录数据源时实现它。
+// 单独开一个接口而不是塞进 DataSourceRepository，是为了不破坏既有测试替身；
+// 服务层按类型断言使用，缺少该能力时只跳过多余的"根目录重叠"校验。
+type LocalFolderRootLister interface {
+	FindLocalFolderByTenant(ctx context.Context, tenantID uint64) ([]*types.DataSource, error)
 }
 
 // SyncLogRepository defines database access patterns for sync logs

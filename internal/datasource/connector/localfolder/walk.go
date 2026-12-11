@@ -30,6 +30,19 @@ type scanStats struct {
 	TooLarge    int // 超过单文件上限
 	Empty       int // 空文件
 	Unreadable  int // 无权限读取的目录
+	PathTooLong int // 路径超过系统上限，系统直接拒绝访问
+	// 失败样本：日志里给出具体路径，用户才知道该去修哪一个目录，而不是只看到计数。
+	UnreadablePaths []string
+	TooLongPaths    []string
+}
+
+const maxReportedPaths = 3
+
+func recordPath(list *[]string, rel string) {
+	if len(*list) >= maxReportedPaths || rel == "" {
+		return
+	}
+	*list = append(*list, rel)
 }
 
 type fileEntry struct {
@@ -100,6 +113,14 @@ func (c config) walk(ctx context.Context, fn func(fileEntry) error) (scanStats, 
 			if err != nil {
 				if os.IsPermission(err) {
 					stats.Unreadable++
+					recordPath(&stats.UnreadablePaths, cur.rel)
+					continue
+				}
+				if isPathTooLongErr(err) {
+					// 路径超过系统上限（Windows 默认 260 字符且未开启长路径）。
+					// 明确计数并带上路径，避免用户以为"文件丢了"。
+					stats.PathTooLong++
+					recordPath(&stats.TooLongPaths, cur.rel)
 					continue
 				}
 				if os.IsNotExist(err) {
@@ -129,7 +150,13 @@ func (c config) walk(ctx context.Context, fn func(fileEntry) error) (scanStats, 
 				}
 				info, err := entry.Info()
 				if err != nil {
-					stats.Unreadable++
+					if isPathTooLongErr(err) {
+						stats.PathTooLong++
+						recordPath(&stats.TooLongPaths, rel)
+					} else {
+						stats.Unreadable++
+						recordPath(&stats.UnreadablePaths, rel)
+					}
 					continue
 				}
 				// 符号链接 / 目录联接 / 快捷方式一律不跟随：

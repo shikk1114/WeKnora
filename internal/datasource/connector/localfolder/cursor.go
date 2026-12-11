@@ -22,6 +22,9 @@ type cursor struct {
 	Files            map[string]string `json:"files"`
 	FullSync         bool              `json:"full_sync,omitempty"`
 	FullSyncBaseline map[string]string `json:"full_sync_baseline,omitempty"`
+	// Warnings 记录本轮"跳过但没有失败"的情况（无权限目录、超长路径等），
+	// 由 service 写进同步日志，避免用户只看到计数却不知道原因。
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 func hashScope(seed string) string {

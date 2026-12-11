@@ -3,8 +3,10 @@ package localfolder
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/datasource"
@@ -103,7 +105,28 @@ func (r *syncRun) scan() error {
 		return r.mutated()
 	})
 	r.stats = stats
+	r.cur.Warnings = scanWarnings(stats)
 	return err
+}
+
+// scanWarnings 把"跳过但没有导致同步失败"的扫描情况转成可读提示。
+func scanWarnings(stats scanStats) []string {
+	var out []string
+	if stats.Unreadable > 0 {
+		msg := fmt.Sprintf("有 %d 处目录或文件无读取权限，已跳过", stats.Unreadable)
+		if len(stats.UnreadablePaths) > 0 {
+			msg += "（例：" + strings.Join(stats.UnreadablePaths, "、") + "）"
+		}
+		out = append(out, msg)
+	}
+	if stats.PathTooLong > 0 {
+		msg := fmt.Sprintf("有 %d 个路径超过系统长度上限，已跳过", stats.PathTooLong)
+		if len(stats.TooLongPaths) > 0 {
+			msg += "（例：" + strings.Join(stats.TooLongPaths, "、") + "）"
+		}
+		out = append(out, msg)
+	}
+	return out
 }
 
 // markFailed 把失败文件在游标里置空，使其在下一轮被当作"需要重试"。
