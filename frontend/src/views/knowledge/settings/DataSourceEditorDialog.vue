@@ -2660,7 +2660,6 @@ const drawerConfirmText = computed(() => {
         <div v-if="form.type !== 'local_folder'" class="form-item form-item--flat">
           <t-checkbox v-model="form.sync_deletions">{{ t('datasource.syncDeletions') }}</t-checkbox>
         </div>
-        <p v-else class="form-desc">{{ t('datasource.localFolder.syncDeletionsNote') }}</p>
       </section>
 
       <!-- DingTalk only: which extra node types the connector may ingest. -->

@@ -875,7 +875,6 @@ export default {
       retentionImmediateConfirmTitle: '切换为“立即清理”？',
       retentionImmediateConfirmBody: '保存后，该数据源当前 {count} 篇失效文档会在下一次同步时被直接清理，源文件再放回原位置也无法恢复。确定切换？',
       retentionImmediateConfirmBtn: '切换为立即清理',
-      syncDeletionsNote: '本地目录的删除处理由第 3 步“源文件删除后”统一设置，此处不再单独勾选。',
       retention7: '7 天',
       retention30: '30 天（默认）',
       retention90: '90 天',

@@ -546,7 +546,6 @@ export default {
       retentionImmediateConfirmTitle: 'Switch to "Purge immediately"?',
       retentionImmediateConfirmBody: 'After saving, the {count} missing document(s) in this data source will be purged on the next sync; putting the files back will no longer restore them. Switch anyway?',
       retentionImmediateConfirmBtn: 'Switch to immediate purge',
-      syncDeletionsNote: 'For a local folder, deletion handling is configured in step 3 ("After a source file is deleted"); the separate checkbox is no longer used.',
       retention7: '7 days',
       retention30: '30 days (default)',
       retention90: '90 days',
