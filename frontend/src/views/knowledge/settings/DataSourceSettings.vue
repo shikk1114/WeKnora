@@ -132,7 +132,11 @@ async function handlePurgeMissing(ds: DataSource) {
     }
     const dialog = DialogPlugin.confirm({
       header: t('datasource.localFolder.purgeMissing'),
-      body: `${t('datasource.localFolder.purgeMissingConfirm')}（${count}）`,
+      body: t('datasource.localFolder.purgeMissingConfirm', {
+        name: ds.name,
+        count,
+        days: Number((ds.config as any)?.settings?.missing_retention_days ?? 30),
+      }),
       confirmBtn: { content: t('datasource.localFolder.purgeMissing'), theme: 'danger' },
       onConfirm: async () => {
         dialog.destroy()

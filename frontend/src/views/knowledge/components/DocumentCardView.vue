@@ -6,6 +6,7 @@ import { formatReferenceSnippet } from '@/utils/referenceSources';
 import KnowledgeTagPopover from './KnowledgeTagPopover.vue';
 import DocumentFileIcon from './DocumentFileIcon.vue';
 import DocumentActionMenu from './DocumentActionMenu.vue';
+import LocalFolderDeleteDialog from './LocalFolderDeleteDialog.vue';
 import FolderPickerMenu, { type FolderOption } from './FolderPickerMenu.vue';
 import KnowledgeProcessingTimeline from '@/components/knowledge-processing-timeline.vue';
 import { shownStall } from '@/utils/knowledgeProcessingStall';
@@ -95,6 +96,21 @@ const folderPickerItemId = ref<string | null>(null);
 
 // --- Menu index tracking ---
 const activeMenuIndex = ref(-1);
+
+// [local-folder] 二开：删除确认框挂在视图层，避免被行菜单宽度压扁。
+const localDeleteVisible = ref(false);
+const localDeleteItem = ref<KnowledgeCard | null>(null);
+const openLocalDelete = (item: KnowledgeCard) => {
+  activeMenuIndex.value = -1;
+  localDeleteItem.value = item;
+  localDeleteVisible.value = true;
+};
+const confirmLocalDelete = (options: { deleteSourceFiles: boolean }) => {
+  const item = localDeleteItem.value;
+  localDeleteVisible.value = false;
+  localDeleteItem.value = null;
+  if (item) emit('action', 'delete', item, options);
+};
 const onMenuVisibleChange = (visible: boolean, item: KnowledgeCard, index: number) => {
   // Let the popup own the trigger click. Opening it in the button's click
   // handler makes the popup interpret that same click as a request to close.
@@ -444,6 +460,7 @@ const handleAction = (action: 'download' | 'edit' | 'view-trace' | 'reparse' | '
                   @move-folder="handleAction('move-folder', item)"
                   @batch-manage="handleAction('batch-manage', item)"
                   @delete="(opts?: { deleteSourceFiles: boolean }) => handleAction('delete', item, opts)"
+                  @request-delete="openLocalDelete(item)"
                 />
               </div>
 
@@ -686,6 +703,11 @@ const handleAction = (action: 'download' | 'edit' | 'view-trace' | 'reparse' | '
       </template>
     </div>
   </Teleport>
+  <LocalFolderDeleteDialog
+    v-model:visible="localDeleteVisible"
+    :file-name="localDeleteItem?.file_name || ''"
+    @confirm="confirmLocalDelete"
+  />
 </template>
 
 <style scoped lang="less">

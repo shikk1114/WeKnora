@@ -5,6 +5,7 @@ import { formatFileSize } from '@/utils/files';
 import KnowledgeTagPopover from './KnowledgeTagPopover.vue';
 import DocumentFileIcon from './DocumentFileIcon.vue';
 import DocumentActionMenu from './DocumentActionMenu.vue';
+import LocalFolderDeleteDialog from './LocalFolderDeleteDialog.vue';
 import FolderPickerMenu, { type FolderOption } from './FolderPickerMenu.vue';
 import { shownStall } from '@/utils/knowledgeProcessingStall';
 import type { FolderEntry } from '../folderTree';
@@ -240,6 +241,21 @@ const onRowCheckboxChange = (item: KnowledgeItem, checked: boolean, ctx?: { e?: 
 };
 
 const moreOpen = ref<string | null>(null);
+
+// [local-folder] 二开：删除确认框挂在视图层，避免被行菜单宽度压扁。
+const localDeleteVisible = ref(false);
+const localDeleteItem = ref<KnowledgeItem | null>(null);
+const openLocalDelete = (item: KnowledgeItem) => {
+  moreOpen.value = null;
+  localDeleteItem.value = item;
+  localDeleteVisible.value = true;
+};
+const confirmLocalDelete = (options: { deleteSourceFiles: boolean }) => {
+  const item = localDeleteItem.value;
+  localDeleteVisible.value = false;
+  localDeleteItem.value = null;
+  if (item) emit('action', 'delete', item, options);
+};
 const onMoreVisible = (id: string, visible: boolean) => {
   if (!visible && moreOpen.value !== id) return;
   if (visible && moreOpen.value !== id) folderPickerItemId.value = null;
@@ -453,6 +469,7 @@ const handleAction = (action: 'download' | 'edit' | 'reparse' | 'cancel-parse' |
                   @move-folder="handleAction('move-folder', item)"
                   @batch-manage="handleAction('batch-manage', item)"
                   @delete="(opts?: { deleteSourceFiles: boolean }) => handleAction('delete', item, opts)"
+                  @request-delete="openLocalDelete(item)"
                 />
               </div>
 
@@ -520,6 +537,11 @@ const handleAction = (action: 'download' | 'edit' | 'reparse' | 'cancel-parse' |
       </div>
     </div>
     </section>
+    <LocalFolderDeleteDialog
+      v-model:visible="localDeleteVisible"
+      :file-name="localDeleteItem?.file_name || ''"
+      @confirm="confirmLocalDelete"
+    />
   </div>
 </template>
 

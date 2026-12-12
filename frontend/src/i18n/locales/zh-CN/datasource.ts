@@ -876,7 +876,7 @@ export default {
       retention90: '90 天',
       retentionForever: '永久保留（不自动清理）',
       purgeMissing: '清理失效文档',
-      purgeMissingConfirm: '将清理本数据源中已超过保留期的失效文档（索引、向量与统计一并删除），磁盘文件不受影响。继续？',
+      purgeMissingConfirm: '数据源“{name}”下有 {count} 篇文档已超过保留期（{days} 天）。清理将删除其索引、分块与向量；磁盘上的原文件不受影响，清理后不可恢复。是否继续？',
       purgeMissingNone: '没有超过保留期的失效文档。',
       purgeMissingDone: '已清理 {count} 个失效文档。',
       purgeMissingDryRunFail: '统计到期文档失败：{error}',

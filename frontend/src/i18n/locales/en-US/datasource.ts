@@ -547,7 +547,7 @@ export default {
       retention90: '90 days',
       retentionForever: 'Keep forever (no automatic purge)',
       purgeMissing: 'Purge missing documents',
-      purgeMissingConfirm: 'Purge documents of this data source that exceeded the retention period (index, vectors and stats are removed). Files on disk are untouched. Continue?',
+      purgeMissingConfirm: '{count} document(s) in data source "{name}" exceeded the retention period ({days} days). Purging removes their index, chunks and vectors; files on disk are untouched and the purge cannot be undone. Continue?',
       purgeMissingNone: 'No missing document has exceeded the retention period.',
       purgeMissingDone: 'Purged {count} missing document(s).',
       purgeMissingDryRunFail: 'Counting expired documents failed: {error}',

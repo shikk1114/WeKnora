@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed } from 'vue';
 
 interface KnowledgeItem {
   id: string;
@@ -29,6 +29,8 @@ const emit = defineEmits<{
   (e: 'move-folder'): void;
   (e: 'batch-manage'): void;
   (e: 'delete', options?: { deleteSourceFiles: boolean }): void;
+  /** 本地目录文档：请求由父级打开删除确认框（弹窗不能挂在行菜单里，否则会被菜单宽度压扁）。 */
+  (e: 'request-delete'): void;
 }>();
 
 
@@ -48,17 +50,10 @@ const isLocalFolder = computed(() => {
   return (channel === true ? 'true' : String(channel ?? '')) === 'local_folder';
 });
 
-const deleteDialogVisible = ref(false);
-const deleteSourceFiles = ref(false);
-
+// [local-folder] 二开：删除确认框由父级渲染。弹窗若留在行菜单容器内，会被菜单宽度限制，
+// 且收起菜单会连带卸载弹窗，因此这里只发请求。
 const openDeleteDialog = () => {
-  deleteSourceFiles.value = false;
-  deleteDialogVisible.value = true;
-};
-
-const confirmLocalDelete = () => {
-  deleteDialogVisible.value = false;
-  emit('delete', { deleteSourceFiles: deleteSourceFiles.value });
+  emit('request-delete');
 };
 </script>
 
@@ -156,22 +151,6 @@ const confirmLocalDelete = () => {
       <span>{{ $t('knowledgeBase.deleteDocument') }}</span>
     </div>
   </t-popconfirm>
-
-  <t-dialog
-    v-model:visible="deleteDialogVisible"
-    :header="$t('knowledgeBase.localDeleteTitle')"
-    :confirm-btn="{ content: $t('knowledgeBase.confirmDelete'), theme: 'danger' }"
-    :cancel-btn="{ content: $t('common.cancel') }"
-    placement="center"
-    width="440px"
-    @confirm="confirmLocalDelete"
-  >
-    <p class="local-delete-body">{{ $t('knowledgeBase.localDeleteBody', { fileName }) }}</p>
-    <t-checkbox v-model="deleteSourceFiles">
-      {{ $t('knowledgeBase.localDeleteTrashOption') }}
-    </t-checkbox>
-    <p class="local-delete-hint">{{ $t('knowledgeBase.localDeleteHint') }}</p>
-  </t-dialog>
 </template>
 
 <style scoped lang="less">
@@ -253,16 +232,5 @@ const confirmLocalDelete = () => {
       background: transparent;
     }
   }
-}
-
-.local-delete-body {
-  margin: 0 0 12px;
-  color: var(--td-text-color-primary);
-}
-
-.local-delete-hint {
-  margin: 8px 0 0;
-  font-size: var(--app-text-sm);
-  color: var(--td-text-color-secondary);
 }
 </style>
