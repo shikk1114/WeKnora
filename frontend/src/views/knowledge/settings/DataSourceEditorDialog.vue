@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
-import { MessagePlugin } from 'tdesign-vue-next'
+import { MessagePlugin, DialogPlugin } from 'tdesign-vue-next'
 import { useI18n } from 'vue-i18n'
 import {
   createDataSource,
@@ -14,6 +14,7 @@ import {
   deleteDataSource,
   putDataSourceCredentials,
   deleteDataSourceCredentials,
+  getMissingDocumentsCount,
   type DataSource,
   type Resource,
 } from '@/api/datasource'
@@ -1605,6 +1606,41 @@ async function commitCredentialsIfNeeded(dsId: string): Promise<boolean> {
 
 // --- Final submit ---
 async function handleSubmit() {
+  // [local-folder] 二开：从保留类档位切到"立即清理"是不可恢复动作，
+  // 先统计当前失效文档数量并让用户二次确认；新建数据源没有存量文档，不拦。
+  const isLocalFolder = form.value.type === 'local_folder'
+  const nextDays = Number(form.value.config.settings?.missing_retention_days)
+  const prevDays = Number((props.dataSource?.config as any)?.settings?.missing_retention_days)
+  if (
+    isLocalFolder
+    && nextDays === -1
+    && props.dataSource?.type === 'local_folder'
+    && prevDays !== -1
+  ) {
+    let missingCount = 0
+    try {
+      const res: any = await getMissingDocumentsCount(props.dataSource.id)
+      missingCount = Number(res?.count ?? 0)
+    } catch {
+      missingCount = 0
+    }
+    const dialog = DialogPlugin.confirm({
+      header: t('datasource.localFolder.retentionImmediateConfirmTitle'),
+      body: t('datasource.localFolder.retentionImmediateConfirmBody', { count: missingCount }),
+      confirmBtn: { content: t('datasource.localFolder.retentionImmediateConfirmBtn'), theme: 'danger' },
+      cancelBtn: t('common.cancel'),
+      theme: 'danger',
+      onConfirm: () => {
+        dialog.destroy()
+        doSubmit()
+      },
+    })
+    return
+  }
+  await doSubmit()
+}
+
+async function doSubmit() {
   form.value.config.resource_ids = selectedResourceIds.value
   submitting.value = true
   try {
@@ -2515,6 +2551,7 @@ const drawerConfirmText = computed(() => {
           <t-option :value="7" :label="t('datasource.localFolder.retention7')" />
           <t-option :value="90" :label="t('datasource.localFolder.retention90')" />
           <t-option :value="0" :label="t('datasource.localFolder.retentionForever')" />
+          <t-option :value="-1" :label="t('datasource.localFolder.retentionImmediate')" />
         </t-select>
         <p class="form-desc">{{ t('datasource.localFolder.retentionHint') }}</p>
       </div>
@@ -2620,9 +2657,10 @@ const drawerConfirmText = computed(() => {
           <p class="form-desc">{{ t('datasource.parseModeHint') }}</p>
         </div>
 
-        <div class="form-item form-item--flat">
+        <div v-if="form.type !== 'local_folder'" class="form-item form-item--flat">
           <t-checkbox v-model="form.sync_deletions">{{ t('datasource.syncDeletions') }}</t-checkbox>
         </div>
+        <p v-else class="form-desc">{{ t('datasource.localFolder.syncDeletionsNote') }}</p>
       </section>
 
       <!-- DingTalk only: which extra node types the connector may ingest. -->

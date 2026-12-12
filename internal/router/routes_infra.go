@@ -346,6 +346,7 @@ func RegisterDataSourceRoutes(
 		// Sync management — Admin+
 		ds.POST("/:id/sync", g.Admin(), handler.ManualSync)
 		ds.POST("/:id/purge-missing", g.Admin(), handler.PurgeMissingDocuments)
+		ds.GET("/:id/missing-count", g.Viewer(), handler.CountMissingDocuments)
 		ds.POST("/:id/pause", g.Admin(), handler.PauseDataSource)
 		ds.POST("/:id/resume", g.Admin(), handler.ResumeDataSource)
 

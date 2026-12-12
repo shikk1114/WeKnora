@@ -69,6 +69,9 @@ type DataSourceService interface {
 	// dryRun=true 只统计不删除。返回受影响文档数。
 	PurgeMissingLocalFolderDocuments(ctx context.Context, dsID string, dryRun bool) (int, error)
 
+	// CountMissingLocalFolderDocuments 统计本地目录数据源当前所有失效文档（不分是否到期）。
+	CountMissingLocalFolderDocuments(ctx context.Context, dsID string) (int, error)
+
 	// PauseDataSource pauses a data source's scheduled syncs
 	PauseDataSource(ctx context.Context, id string) error
 
@@ -86,7 +89,7 @@ type DataSourceService interface {
 }
 
 // DataSourceRepository defines database access patterns for data sources
-type DataSourceRepository interface {	// Create inserts a new data source record
+type DataSourceRepository interface { // Create inserts a new data source record
 	Create(ctx context.Context, ds *types.DataSource) error
 
 	// FindByID retrieves a data source by ID

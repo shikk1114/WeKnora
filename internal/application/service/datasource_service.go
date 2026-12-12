@@ -115,20 +115,28 @@ func (s *DataSourceService) CreateDataSource(ctx context.Context, ds *types.Data
 	// Validate configuration
 	if cfg, err := ds.ParseConfig(); err == nil && cfg != nil {
 		cfg.StripNonSecretCredentials(ds.Type)
-		// [local-folder] 二开：失效保留期缺省落 30 天，写进配置而不是只靠代码默认，
-		// 这样界面回读、改配、导出时都能看到实际生效的值。
+		// [local-folder] 二开：源文件删除后的处理缺省落 30 天，写进配置而不是只靠
+		// 代码默认，这样界面回读、改配、导出时都能看到实际生效的值。
+		// 本地目录不再使用 sync_deletions：若调用方仍传 true 且没给保留期，按
+		// "立即清理"迁移，保持旧行为；其余情况一律强制关闭。
 		if ds.Type == types.ConnectorTypeLocalFolder {
 			if cfg.Settings == nil {
 				cfg.Settings = map[string]interface{}{}
 			}
 			if _, ok := cfg.Settings[SettingLocalFolderMissingRetentionDays]; !ok {
-				cfg.Settings[SettingLocalFolderMissingRetentionDays] = LocalFolderDefaultMissingRetentionDays
+				if ds.SyncDeletions {
+					cfg.Settings[SettingLocalFolderMissingRetentionDays] = LocalFolderImmediatePurge
+				} else {
+					cfg.Settings[SettingLocalFolderMissingRetentionDays] = LocalFolderDefaultMissingRetentionDays
+				}
 			}
+			ds.SyncDeletions = false
 		}
 		if blob, err := cfg.ToJSON(); err == nil {
 			ds.Config = blob
 		}
 	}
+	normalizeLocalFolderDeletionPolicy(ds, ds.Type)
 	if err := s.validateDataSourceConfig(ctx, ds, ds.Status == types.DataSourceStatusPaused); err != nil {
 		return nil, err
 	}
@@ -298,6 +306,9 @@ func (s *DataSourceService) updateDataSource(
 	if connectorType == "" {
 		connectorType = existing.Type
 	}
+	// [local-folder] 二开：本地目录只用"源文件删除后"一个开关，sync_deletions 强制关闭；
+	// 旧配置里勾着同步删除且没写保留期的，归一化为"立即清理"，行为不变但不走硬删分支。
+	normalizeLocalFolderDeletionPolicy(ds, connectorType)
 	// [local-folder] 二开：允许继续维护既有本地目录源（改规则、改策略、解绑），
 	// 但不允许在非桌面形态把别的类型改成它，否则等于绕过创建闸门。
 	if connectorType == types.ConnectorTypeLocalFolder &&
@@ -869,6 +880,17 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 		_ = s.dsRepo.UpdateSyncState(ctx, ds)
 		return err
 	}
+	// [local-folder] 二开："立即清理"档位在每轮同步开始时先把已经标记失效的文档清掉。
+	// 已经失效的文档不参与扫描比对（读文件失败就跳过），否则切换到立即清理后
+	// 这些存量文档永远等不到删除。
+	if ds.Type == types.ConnectorTypeLocalFolder && localFolderRetentionDays(ds) < 0 {
+		if n, err := s.purgeExpiredMissingLocalFolderKnowledge(ctx, ds, false); err != nil {
+			logger.Warnf(ctx, "purge missing documents at sync start failed: %v", err)
+		} else if n > 0 {
+			logger.Infof(ctx, "[local-folder] immediate purge removed %d missing document(s) at sync start", n)
+		}
+	}
+
 	// Streaming path: connectors that support it interleave fetch→ingest→
 	// checkpoint so a large sync bounds memory and resumes after a timeout
 	// instead of restarting (Tencent/WeKnora#2136). Others fall back below.
@@ -1621,14 +1643,18 @@ func (s *DataSourceService) applyFetchedItem(
 	tagIDs []string, result *types.SyncResult,
 ) (nonBlockingFailure bool, ingestErr error) {
 	if item.IsDeleted {
-		// [local-folder] 二开：本地目录的源文件消失时，默认不删索引，只把文档置为失效
-		//（不参与召回、但正文与向量都保留），文件回到原路径后自动恢复。
-		// 只有用户显式开启"同步删除"时，才走下面的真实删除分支。
-		if item.LocalPath != "" && !ds.SyncDeletions {
+		// [local-folder] 二开：本地目录的源文件消失时按"源文件删除后"档位处理：
+		// 保留类档位（7/30/90/永久）只把文档置为失效（不参与召回、正文与向量保留），
+		// 文件回到原路径后自动恢复；"立即清理"档位（-1）才走下面的真实删除分支。
+		// sync_deletions 对本地目录已强制关闭，不再参与这里的判断。
+		localImmediate := item.LocalPath != "" &&
+			ds.Type == types.ConnectorTypeLocalFolder &&
+			localFolderRetentionDays(ds) < 0
+		if item.LocalPath != "" && !localImmediate {
 			return false, s.disableMissingLocalFolderFile(ctx, ds, item, result)
 		}
 		selectedDeleted := item.Metadata[types.MetaKeySelectedResourceDeleted] == "true"
-		if !ds.SyncDeletions {
+		if !ds.SyncDeletions && !localImmediate {
 			if selectedDeleted {
 				var existing *types.Knowledge
 				if s.knowledgeService != nil && s.knowledgeService.GetRepository() != nil && item.ExternalID != "" {
@@ -2486,13 +2512,13 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 	// document tracks the original file in place (same name, same location).
 	if item.LocalPath != "" {
 		// [local-folder] 二开：用户此前从界面移除过这份文件（软删行留了墓碑），
-	// 内容没变就不再登记回来；内容变了则丢墓碑按新文件重建。
-	if skipped, skipErr := s.skipUserRemovedLocalFolderDoc(ctx, ds, item); skipErr != nil {
-		return false, skipErr
-	} else if skipped {
-		return false, nil
-	}
-	// [local-folder] 二开：先尝试"认领"被解绑数据源留下的同路径文档行。
+		// 内容没变就不再登记回来；内容变了则丢墓碑按新文件重建。
+		if skipped, skipErr := s.skipUserRemovedLocalFolderDoc(ctx, ds, item); skipErr != nil {
+			return false, skipErr
+		} else if skipped {
+			return false, nil
+		}
+		// [local-folder] 二开：先尝试"认领"被解绑数据源留下的同路径文档行。
 		// 解绑默认保留索引，重新绑定同一目录时若直接登记会再插一份，列表与统计翻倍，
 		// 旧行还会因为指向已删数据源而打不开。认领把旧行改指向新数据源，按更新处理。
 		if adopted, adoptErr := s.adoptLocalFolderFile(ctx, ds, item, metadata); adoptErr != nil {

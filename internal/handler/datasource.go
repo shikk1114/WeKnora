@@ -506,6 +506,33 @@ func (h *DataSourceHandler) PurgeMissingDocuments(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"success": true, "purged": purged, "dry_run": req.DryRun})
 }
 
+// CountMissingDocuments godoc
+// @Summary 统计本地目录失效文档数量
+// @Description 统计该本地目录数据源当前所有"源文件已删除"的文档数量（不分是否到期），用于切换"立即清理"档位前的风险提示。
+// @Tags DataSource
+// @Param id path string true "Data source ID" extensions(x-agent=data_source_id)
+// @Success 200 {object} map[string]interface{}
+// @Router /datasource/{id}/missing-count [get]
+func (h *DataSourceHandler) CountMissingDocuments(c *gin.Context) {
+	ctx := c.Request.Context()
+	tenantID := h.getTenantID(c)
+	if tenantID == 0 {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	id := c.Param("id")
+	if _, status, msg := h.getOwnedDataSource(ctx, tenantID, id); status != http.StatusOK {
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	count, err := h.service.CountMissingLocalFolderDocuments(ctx, id)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "count": count})
+}
+
 // PauseDataSource godoc
 // @Summary 暂停数据源同步
 // @Description Pause a data source's scheduled syncs

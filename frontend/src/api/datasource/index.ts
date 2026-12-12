@@ -155,6 +155,11 @@ export function purgeMissingDocuments(id: string, dryRun = false) {
   return post(`/api/v1/datasource/${id}/purge-missing`, { dry_run: dryRun })
 }
 
+// 统计该本地目录源当前所有失效文档（不分是否到期），用于切换"立即清理"档位前的提示。
+export function getMissingDocumentsCount(id: string) {
+  return get(`/api/v1/datasource/${id}/missing-count`)
+}
+
 export function pauseDataSource(id: string) {
   return post(`/api/v1/datasource/${id}/pause`, {})
 }

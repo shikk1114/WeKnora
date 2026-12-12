@@ -122,7 +122,14 @@ async function handleSync(ds: DataSource) {
   }
 }
 
+function usesImmediatePurge(ds: DataSource) {
+  return ds.type === 'local_folder'
+    && Number((ds.config as any)?.settings?.missing_retention_days) === -1
+}
+
 async function handlePurgeMissing(ds: DataSource) {
+  // "立即清理"档位下不会积累失效文档，入口本身隐藏，这里再兜一层防止误触。
+  if (usesImmediatePurge(ds)) return
   try {
     const preview: any = await purgeMissingDocuments(ds.id, true)
     const count = Number(preview?.purged || 0)
@@ -312,7 +319,7 @@ onBeforeUnmount(stopPolling)
                         <t-icon name="root-list" /> {{ t('datasource.logs') }}
                       </t-dropdown-item>
                       <t-dropdown-item
-                        v-if="canManageDataSource && ds.type === 'local_folder'"
+                        v-if="canManageDataSource && ds.type === 'local_folder' && !usesImmediatePurge(ds)"
                         :disabled="isSyncRunning(ds)"
                         @click="handlePurgeMissing(ds)"
                       >
