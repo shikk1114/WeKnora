@@ -725,12 +725,13 @@ func TestProcessSync_ErrorRecoveryRestoresCronAndQuietRoundKeepsSchedule(t *test
 	require.NoError(t, err)
 	assert.Equal(t, types.DataSourceStatusError, stored.Status)
 
-	// User expands scope via UpdateDataSource while ds is in error state:
-	// UpdateDataSource unregisters the cron entry because status != active.
+	// User expands scope via UpdateDataSource while ds is in error state.
+	// C01: error-state sources stay registered so the scheduler can retry with
+	// backoff; editing the scope must not silently disarm that retry.
 	setDataSourceResourceIDs(t, stored, []string{rootTok + ":" + dir1Tok, rootTok + ":" + dir2Tok})
 	_, err = svc.UpdateDataSource(ctx, stored)
 	require.NoError(t, err)
-	assert.Equal(t, 0, f.scheduler.EntryCount())
+	assert.Equal(t, 1, f.scheduler.EntryCount(), "error source must stay scheduled for auto-retry")
 
 	// Round 2: manual sync picks up dir2, transitions ds error -> active, and
 	// immediately re-registers the cron entry in the live Scheduler.

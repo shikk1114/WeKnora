@@ -271,12 +271,25 @@ func parseRetryAfter(value string, now time.Time) time.Duration {
 
 // LogRequest emits the standard request log line with image payloads
 // compacted so data URIs do not flood the log.
+//
+// [local-folder] 二开：日志正文必须有上限。文档解析会把整篇正文交给
+// embedding / LLM 接口，原样打印时单条日志可达 MB 级，长时间运行能把
+// stdout 日志撑到 GB 级（曾出现 1.5GB 单文件）。这里截断到 8KB 并注明原始大小。
+const maxRequestLogBytes = 8 << 10
+
 func LogRequest(ctx context.Context, url, model string, body []byte, stream bool) {
 	pretty := body
 	var buf bytes.Buffer
 	if err := json.Indent(&buf, body, "", "  "); err == nil {
 		pretty = buf.Bytes()
 	}
+	text := string(pretty)
+	if len(pretty) > maxRequestLogBytes {
+		trimmed := strings.ToValidUTF8(string(pretty[:maxRequestLogBytes]), "")
+		logger.Infof(ctx, "[LLM Request] endpoint=%s, model=%s, stream=%v, request(原始 %d 字节，已截断):\n%s…",
+			url, model, stream, len(body), trimmed)
+		return
+	}
 	logger.Infof(ctx, "[LLM Request] endpoint=%s, model=%s, stream=%v, request:\n%s",
-		url, model, stream, secutils.CompactImageDataURLForLog(string(pretty)))
+		url, model, stream, secutils.CompactImageDataURLForLog(text))
 }

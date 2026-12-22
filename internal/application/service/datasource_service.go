@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -42,6 +43,18 @@ type DataSourceService struct {
 	tenantRepo        interfaces.TenantRepository
 	tagService        interfaces.KnowledgeTagService
 	audit             interfaces.AuditLogService
+	// manualSyncMu serialises "check no running sync + create running log" per
+	// data source. HasRunningSync alone is a TOCTOU check: two clicks in the
+	// same process can both pass it before either log row is inserted.
+	manualSyncMu sync.Map
+	// localSyncSlots bounds concurrent local-folder syncs in this process.
+	// Multiple KBs scheduled on the same minute would otherwise scan several
+	// large trees at once and spike disk/CPU/docreader pressure.
+	localSyncSlots chan struct{}
+	// forceRebuildAt records the last accepted force-rebuild per data source so
+	// a second click inside forceRebuildCooldown is rejected instead of enqueuing
+	// another full re-parse of the whole tree.
+	forceRebuildAt sync.Map
 }
 
 // NewDataSourceService creates a new data source service
@@ -68,6 +81,48 @@ func NewDataSourceService(
 		tenantRepo:        tenantRepo,
 		tagService:        tagService,
 		audit:             audit,
+		localSyncSlots:    make(chan struct{}, localSyncConcurrency()),
+	}
+}
+
+// localSyncConcurrency 控制同一进程内同时执行的本地目录同步数。
+// 桌面版默认 1，避免多个大目录同时全树扫描；服务端可用环境变量调到 2–4。
+func localSyncConcurrency() int {
+	const (
+		defaultLimit = 1
+		maxLimit     = 4
+	)
+	raw := strings.TrimSpace(os.Getenv("WEKNORA_LOCAL_SYNC_CONCURRENCY"))
+	if raw == "" {
+		return defaultLimit
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return defaultLimit
+	}
+	if n > maxLimit {
+		return maxLimit
+	}
+	return n
+}
+
+// acquireLocalSyncSlot 等待一个本地目录同步槽位。返回的 release 必须调用。
+func (s *DataSourceService) acquireLocalSyncSlot(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return func() {}, err
+	}
+	if s.localSyncSlots == nil {
+		return func() {}, nil
+	}
+	if len(s.localSyncSlots) >= cap(s.localSyncSlots) {
+		logger.Infof(ctx, "[local-folder] waiting for a sync slot (running=%d limit=%d)",
+			len(s.localSyncSlots), cap(s.localSyncSlots))
+	}
+	select {
+	case s.localSyncSlots <- struct{}{}:
+		return func() { <-s.localSyncSlots }, nil
+	case <-ctx.Done():
+		return func() {}, ctx.Err()
 	}
 }
 
@@ -318,7 +373,13 @@ func (s *DataSourceService) updateDataSource(
 	}
 	activatingDingTalk := connectorType == types.ConnectorTypeDingTalk &&
 		existing.Status == types.DataSourceStatusPaused && ds.Status == types.DataSourceStatusActive
-	if activatingDingTalk || hasCreds && (ds.Type != existing.Type || configActuallyChanged) {
+	// [local-folder] 二开：本地目录没有 credentials，不能用 hasCreds 决定是否校验；
+	// 改排除规则、扫描上限、根路径时同样要过 connector.Validate，否则非法值
+	// 会被静默保存，直到下一轮同步才炸。
+	needsValidation := activatingDingTalk ||
+		(connectorType == types.ConnectorTypeLocalFolder && configActuallyChanged) ||
+		(hasCreds && (ds.Type != existing.Type || configActuallyChanged))
+	if needsValidation {
 		candidate := *ds
 		candidate.Type = connectorType
 		if len(candidate.Config) == 0 {
@@ -534,8 +595,7 @@ func (s *DataSourceService) ValidateConnection(ctx context.Context, dsID string)
 	// Validate connection
 	if err := connector.Validate(ctx, config); err != nil {
 		// Update data source with error
-		ds.Status = types.DataSourceStatusError
-		ds.ErrorMessage = err.Error()
+		markDataSourceSyncError(ds, false, err.Error())
 		_ = s.dsRepo.Update(ctx, ds)
 		return err
 	}
@@ -544,6 +604,8 @@ func (s *DataSourceService) ValidateConnection(ctx context.Context, dsID string)
 	if ds.Status == types.DataSourceStatusError {
 		ds.Status = types.DataSourceStatusActive
 		ds.ErrorMessage = ""
+		ds.ErrorRetryCount = 0
+		ds.ErrorRetryAt = nil
 		_ = s.dsRepo.Update(ctx, ds)
 	}
 
@@ -616,8 +678,61 @@ func (s *DataSourceService) ResolveResourceAncestors(
 	return ancestors, nil
 }
 
+// lockManualSync returns an unlock func for the per-source manual-sync mutex.
+func (s *DataSourceService) lockManualSync(dsID string) func() {
+	value, _ := s.manualSyncMu.LoadOrStore(dsID, &sync.Mutex{})
+	mu := value.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
 // ManualSync triggers an immediate sync for a data source
 func (s *DataSourceService) ManualSync(ctx context.Context, dsID string) (*types.SyncLog, error) {
+	return s.enqueueSync(ctx, dsID, false, "manual")
+}
+
+// ForceRebuild 强制重建索引：丢掉游标、把范围内全部文件重新登记并重新解析。
+// 与"立即同步"共用互斥与运行中检查，避免两条任务同时改同一份游标。
+//
+// 加冷却窗口：这是"整库重灌"级别的动作，连点会把每篇文档重复解析多遍。
+// 窗口内再次提交直接拒绝，并把还要等多久告诉调用方。
+func (s *DataSourceService) ForceRebuild(ctx context.Context, dsID string) (*types.SyncLog, error) {
+	if err := s.checkForceRebuildCooldown(dsID); err != nil {
+		return nil, err
+	}
+	syncLog, err := s.enqueueSync(ctx, dsID, true, "rebuild")
+	if err != nil {
+		return nil, err
+	}
+	s.forceRebuildAt.Store(dsID, time.Now())
+	return syncLog, nil
+}
+
+// forceRebuildCooldown 两次强制重建之间的最短间隔。
+const forceRebuildCooldown = 10 * time.Minute
+
+// checkForceRebuildCooldown 返回带人话说明的冷却错误（含剩余等待时间）。
+func (s *DataSourceService) checkForceRebuildCooldown(dsID string) error {
+	value, ok := s.forceRebuildAt.Load(dsID)
+	if !ok {
+		return nil
+	}
+	last, ok := value.(time.Time)
+	if !ok {
+		return nil
+	}
+	wait := forceRebuildCooldown - time.Since(last)
+	if wait <= 0 {
+		return nil
+	}
+	// 向上取整到秒，避免出现"还要等 0 秒"这种读数
+	wait = wait.Truncate(time.Second) + time.Second
+	return fmt.Errorf("%w: 距离上次强制重建不足 %d 分钟，请在 %d 分 %02d 秒后再试",
+		datasource.ErrForceRebuildTooSoon, int(forceRebuildCooldown/time.Minute),
+		int(wait/time.Minute), int(wait%time.Minute/time.Second))
+}
+
+func (s *DataSourceService) enqueueSync(ctx context.Context, dsID string, forceFull bool, trigger string) (*types.SyncLog, error) {
 	ds, err := s.GetDataSource(ctx, dsID)
 	if err != nil {
 		return nil, err
@@ -627,6 +742,17 @@ func (s *DataSourceService) ManualSync(ctx context.Context, dsID string) (*types
 		ds.Status != types.DataSourceStatusError &&
 		ds.Status != types.DataSourceStatusPaused {
 		return nil, datasource.ErrDataSourceNotActive
+	}
+
+	// C13: scheduled sync already guards against overlap; manual sync must use
+	// the same guard. Otherwise a double click / second tab creates another
+	// running log and a second asynq task against the same cursor.
+	unlock := s.lockManualSync(dsID)
+	defer unlock()
+	if running, runErr := s.syncLogRepo.HasRunningSync(ctx, dsID); runErr != nil {
+		return nil, fmt.Errorf("check running sync: %w", runErr)
+	} else if running {
+		return nil, datasource.ErrSyncAlreadyRunning
 	}
 
 	// Create sync log
@@ -647,16 +773,20 @@ func (s *DataSourceService) ManualSync(ctx context.Context, dsID string) (*types
 		DataSourceID: dsID,
 		TenantID:     ds.TenantID,
 		SyncLogID:    syncLog.ID,
-		ForceFull:    false,
+		ForceFull:    forceFull,
 		Initiator:    types.TaskInitiatorFromContext(ctx),
-		Trigger:      "manual",
+		Trigger:      trigger,
 		Language:     types.LanguageFromContextOrDefault(ctx),
 	}
 	langfuse.InjectTracing(ctx, payload)
 
 	payloadJSON, _ := json.Marshal(payload)
 	task := asynq.NewTask(types.TypeDataSourceSync, payloadJSON,
-		asynq.Queue(types.QueueSync), asynq.MaxRetry(5), asynq.Timeout(2*time.Hour))
+		// The scheduler owns retry timing through error_retry_at (15m/1h/6h).
+		// Letting asynq also retry the task increments error_retry_count on each
+		// quick internal retry, so a single failure could jump straight to the
+		// six-hour tier. One persistent retry owner, not two.
+		asynq.Queue(types.QueueSync), asynq.MaxRetry(0), asynq.Timeout(datasource.SyncTimeout(ds)))
 
 	info, err := s.taskEnqueuer.Enqueue(task)
 	if err != nil {
@@ -666,13 +796,14 @@ func (s *DataSourceService) ManualSync(ctx context.Context, dsID string) (*types
 		syncLog.ErrorMessage = err.Error()
 		_ = s.syncLogRepo.Update(ctx, syncLog)
 		if ds.Status != types.DataSourceStatusPaused {
-			ds.Status = types.DataSourceStatusError
+			markDataSourceSyncError(ds, false, fmt.Sprintf("Failed to enqueue sync: %v", err))
+		} else {
+			ds.ErrorMessage = fmt.Sprintf("Failed to enqueue sync: %v", err)
 		}
-		ds.ErrorMessage = fmt.Sprintf("Failed to enqueue sync: %v", err)
 		_ = s.dsRepo.Update(ctx, ds)
 		recordKBActivity(ctx, s.audit, ds.TenantID, ds.KnowledgeBaseID, types.AuditActionDataSourceSyncFailed,
 			"data_source", ds.ID, types.AuditOutcomeFailed,
-			map[string]any{"name": ds.Name, "type": ds.Type, "sync_log_id": syncLog.ID, "trigger": "manual"})
+			map[string]any{"name": ds.Name, "type": ds.Type, "sync_log_id": syncLog.ID, "trigger": trigger})
 		return nil, err
 	}
 
@@ -681,10 +812,70 @@ func (s *DataSourceService) ManualSync(ctx context.Context, dsID string) (*types
 		"data_source", ds.ID, types.AuditOutcomeAccepted,
 		map[string]any{
 			"name": ds.Name, "type": ds.Type, "sync_log_id": syncLog.ID,
-			"task_id": info.ID, "trigger": "manual", "processing_status": "pending",
+			"task_id": info.ID, "trigger": trigger, "processing_status": "pending",
 		})
 	return syncLog, nil
 }
+
+// RetryFailedDocuments 只重试本数据源下解析失败的文档：逐个提交重新解析，
+// 不触发全树扫描，也不动游标。用于一批文档因 docreader 抖动失败后的批量补跑。
+func (s *DataSourceService) RetryFailedDocuments(ctx context.Context, dsID string) (int, error) {
+	ds, err := s.GetDataSource(ctx, dsID)
+	if err != nil {
+		return 0, err
+	}
+	if ds.KnowledgeBaseID == "" {
+		return 0, fmt.Errorf("%w: 数据源未绑定知识库", datasource.ErrInvalidConfig)
+	}
+	root := localFolderRootPath(ds)
+	if root == "" {
+		return 0, fmt.Errorf("%w: 数据源缺少根目录配置", datasource.ErrInvalidConfig)
+	}
+
+	// 重新解析走的是知识库写权限校验（RequireKBWrite）。入口层已经校验过 Admin
+	// 与数据源归属，这里按"服务端已受理的任务"补齐该知识库的写授权。
+	kb, kbErr := s.kbService.GetKnowledgeBaseByID(ctx, ds.KnowledgeBaseID)
+	if kbErr != nil {
+		return 0, fmt.Errorf("read knowledge base: %w", kbErr)
+	}
+	ctx, err = access.WithKBTaskWrite(ctx, kb, ds.TenantID)
+	if err != nil {
+		return 0, fmt.Errorf("%w: data source KB does not belong to its tenant", datasource.ErrInvalidConfig)
+	}
+
+	retried := 0
+	page := 1
+	for page <= 20 { // 上限 20 页 × 200 = 4000 篇，足够覆盖单数据源的失败面
+		res, err := s.knowledgeService.ListPagedKnowledgeByKnowledgeBaseID(ctx, ds.KnowledgeBaseID,
+			&types.Pagination{Page: page, PageSize: 200},
+			types.KnowledgeListFilter{ParseStatus: types.ParseStatusFailed})
+		if err != nil {
+			return retried, err
+		}
+		docs, _ := res.Data.([]*types.Knowledge)
+		if len(docs) == 0 {
+			break
+		}
+		for _, k := range docs {
+			// 同一个知识库可能挂多个本地目录数据源，这里只重试本地目录来源的失败文档。
+			if k.Channel != "" && k.Channel != types.ChannelLocalFolder {
+				continue
+			}
+			if _, err := s.knowledgeService.ReparseKnowledge(ctx, k.ID, nil); err != nil {
+				logger.Errorf(ctx, "retry failed document %s: %v", k.ID, err)
+				continue
+			}
+			retried++
+		}
+		if int64(page*200) >= res.Total {
+			break
+		}
+		page++
+	}
+	return retried, nil
+}
+
+// localFolderRootPath 见同文件下方定义（返回数据源 settings 里的根目录）。
 
 // PauseDataSource pauses a data source's scheduled syncs
 func (s *DataSourceService) PauseDataSource(ctx context.Context, id string) error {
@@ -727,6 +918,15 @@ func (s *DataSourceService) ResumeDataSource(ctx context.Context, id string) err
 	// Re-register cron schedule
 	if err := s.scheduler.AddOrUpdate(ds); err != nil {
 		logger.Warnf(ctx, "failed to re-register cron for ds=%s: %v", ds.ID, err)
+	}
+
+	// C12：恢复后立即补一轮，用户不必等到下一个 30 分钟周期才看到变化。
+	// 已有同步在跑时 ManualSync 会返回 ErrSyncAlreadyRunning，忽略即可。
+	// taskEnqueuer 为空只出现在单元测试/裁剪部署：此时仅恢复调度，不补跑。
+	if s.taskEnqueuer != nil {
+		if _, syncErr := s.ManualSync(ctx, id); syncErr != nil {
+			logger.Infof(ctx, "resume sync skipped for ds=%s: %v", id, syncErr)
+		}
 	}
 
 	logger.Infof(ctx, "data source resumed: id=%s", id)
@@ -848,6 +1048,7 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 		return fmt.Errorf("%w: data source KB does not belong to its tenant", asynq.SkipRetry)
 	}
 	wasPaused := ds.Status == types.DataSourceStatusPaused
+	ctx = withLocalFolderClaimState(ctx, ds)
 
 	// Get connector
 	connector, err := s.connectorRegistry.Get(ds.Type)
@@ -857,10 +1058,7 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 		syncLog.FinishedAt = timePtr(time.Now().UTC())
 		syncLog.ErrorMessage = fmt.Sprintf("Connector not found: %s", ds.Type)
 		_ = s.syncLogRepo.Update(ctx, syncLog)
-		if !wasPaused {
-			ds.Status = types.DataSourceStatusError
-		}
-		ds.ErrorMessage = syncLog.ErrorMessage
+		markDataSourceSyncError(ds, wasPaused, syncLog.ErrorMessage)
 		_ = s.dsRepo.UpdateSyncState(ctx, ds)
 		return err
 	}
@@ -873,13 +1071,21 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 		syncLog.FinishedAt = timePtr(time.Now().UTC())
 		syncLog.ErrorMessage = fmt.Sprintf("Invalid configuration: %v", err)
 		_ = s.syncLogRepo.Update(ctx, syncLog)
-		if !wasPaused {
-			ds.Status = types.DataSourceStatusError
-		}
-		ds.ErrorMessage = syncLog.ErrorMessage
+		markDataSourceSyncError(ds, wasPaused, syncLog.ErrorMessage)
 		_ = s.dsRepo.UpdateSyncState(ctx, ds)
 		return err
 	}
+	// [local-folder] 二开：同一进程内限制本地目录同步并发，防止多个
+	// 大目录在同一分钟一起全树扫描。等待期间该任务仍显示 running，
+	// 日志写明正在等槽位，避免用户误以为卡死。
+	if ds.Type == types.ConnectorTypeLocalFolder {
+		releaseSlot, slotErr := s.acquireLocalSyncSlot(ctx)
+		if slotErr != nil {
+			return slotErr
+		}
+		defer releaseSlot()
+	}
+
 	// [local-folder] 二开："立即清理"档位在每轮同步开始时先把已经标记失效的文档清掉。
 	// 已经失效的文档不参与扫描比对（读文件失败就跳过），否则切换到立即清理后
 	// 这些存量文档永远等不到删除。
@@ -941,10 +1147,7 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 		syncLog.FinishedAt = timePtr(time.Now().UTC())
 		syncLog.ErrorMessage = fmt.Sprintf("Fetch failed: %v", fetchErr)
 		_ = s.syncLogRepo.Update(ctx, syncLog)
-		if !wasPaused {
-			ds.Status = types.DataSourceStatusError
-		}
-		ds.ErrorMessage = syncLog.ErrorMessage
+		markDataSourceSyncError(ds, wasPaused, syncLog.ErrorMessage)
 		_ = s.dsRepo.UpdateSyncState(ctx, ds)
 		return fetchErr
 	}
@@ -952,6 +1155,9 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 	// Process fetched items and write to knowledge base
 	result := &types.SyncResult{
 		Total: len(items),
+	}
+	if ds.Type == types.ConnectorTypeLocalFolder && nextCursor != nil {
+		result.SkipReasons = localFolderCursorSkipReasons(nextCursor)
 	}
 
 	// Set tenant context so KnowledgeService can resolve tenant info correctly
@@ -964,10 +1170,7 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 		syncLog.FinishedAt = timePtr(time.Now().UTC())
 		syncLog.ErrorMessage = fmt.Sprintf("Failed to get tenant info: %v", err)
 		_ = s.syncLogRepo.Update(ctx, syncLog)
-		if !wasPaused {
-			ds.Status = types.DataSourceStatusError
-		}
-		ds.ErrorMessage = syncLog.ErrorMessage
+		markDataSourceSyncError(ds, wasPaused, syncLog.ErrorMessage)
 		_ = s.dsRepo.UpdateSyncState(ctx, ds)
 		return err
 	}
@@ -1083,6 +1286,30 @@ func recordSyncError(result *types.SyncResult, item types.SyncItemError) {
 	if len(result.Errors) < maxSyncResultErrors {
 		result.Errors = append(result.Errors, item)
 	}
+}
+
+// recordSyncSkipReason merges a per-item skip into the scan-level reason list.
+// Local-folder vaults can contain thousands of images; without this, every one
+// becomes an individual failure and the card reports a huge red failure count.
+func recordSyncSkipReason(result *types.SyncResult, key, sample string) {
+	if result == nil || key == "" {
+		return
+	}
+	for i := range result.SkipReasons {
+		if result.SkipReasons[i].Key != key {
+			continue
+		}
+		result.SkipReasons[i].Count++
+		if sample != "" && len(result.SkipReasons[i].Samples) < 10 {
+			result.SkipReasons[i].Samples = append(result.SkipReasons[i].Samples, sample)
+		}
+		return
+	}
+	reason := types.SyncSkipReason{Key: key, Count: 1}
+	if sample != "" {
+		reason.Samples = []string{sample}
+	}
+	result.SkipReasons = append(result.SkipReasons, reason)
 }
 
 // recordSyncDeletedItem appends a source-deleted item sample to
@@ -1238,14 +1465,20 @@ func (s *DataSourceService) setLocalFolderSourceMissing(
 		if _, exists := meta[types.MetaKeyLocalFolderSourceMissing]; !exists {
 			meta[MetaKeyLocalFolderMissingSince] = time.Now().UTC().Format(time.RFC3339)
 		}
+		delete(meta, types.MetaKeyLocalFolderExcluded)
+		delete(meta, "local_folder_excluded_reason")
 		meta[types.MetaKeyLocalFolderSourceMissing] = "true"
 		status = "disabled"
 	} else {
 		if _, wasMissing := meta[types.MetaKeyLocalFolderSourceMissing]; !wasMissing {
-			return nil
+			if _, wasExcluded := meta[types.MetaKeyLocalFolderExcluded]; !wasExcluded {
+				return nil
+			}
 		}
 		delete(meta, types.MetaKeyLocalFolderSourceMissing)
 		delete(meta, MetaKeyLocalFolderMissingSince)
+		delete(meta, types.MetaKeyLocalFolderExcluded)
+		delete(meta, "local_folder_excluded_reason")
 	}
 	raw, err := json.Marshal(meta)
 	if err != nil {
@@ -1274,10 +1507,11 @@ func (s *DataSourceService) applyLocalFolderUpdate(
 		meta[k] = v
 	}
 	wasMissing := meta[types.MetaKeyLocalFolderSourceMissing] != nil
-	if wasMissing {
-		delete(meta, types.MetaKeyLocalFolderSourceMissing)
-		delete(meta, MetaKeyLocalFolderMissingSince)
-	}
+	wasExcluded := meta[types.MetaKeyLocalFolderExcluded] != nil
+	delete(meta, types.MetaKeyLocalFolderSourceMissing)
+	delete(meta, MetaKeyLocalFolderMissingSince)
+	delete(meta, types.MetaKeyLocalFolderExcluded)
+	delete(meta, "local_folder_excluded_reason")
 	raw, err := json.Marshal(meta)
 	if err != nil {
 		return true, fmt.Errorf("marshal local folder metadata: %w", err)
@@ -1286,9 +1520,9 @@ func (s *DataSourceService) applyLocalFolderUpdate(
 		"metadata":   types.JSON(raw),
 		"updated_at": time.Now(),
 	}
-	if wasMissing {
+	if wasMissing || wasExcluded {
 		columns["enable_status"] = "enabled"
-		logger.Infof(ctx, "[local-folder] source file %s is back, re-enabling knowledge %s",
+		logger.Infof(ctx, "[local-folder] source file %s is back in scope, re-enabling knowledge %s",
 			item.LocalPath, existing.ID)
 	}
 	if err := s.knowledgeService.GetRepository().UpdateKnowledgeColumns(ctx, existing.ID, columns); err != nil {
@@ -1617,7 +1851,21 @@ func (s *DataSourceService) disableMissingLocalFolderFile(
 		logger.Errorf(ctx, "failed to look up local folder knowledge for %s: %v", item.ExternalID, err)
 		return nil
 	}
-	if existing == nil || existing.EnableStatus == "disabled" {
+	if existing == nil {
+		result.Skipped++
+		return nil
+	}
+	meta := map[string]interface{}{}
+	if len(existing.Metadata) > 0 {
+		_ = json.Unmarshal(existing.Metadata, &meta)
+	}
+	// 已排除（文件还在）→ 源文件真的消失：必须把状态从 excluded 切到 missing，
+	// 否则它永远不会进入保留期清理。
+	// 注意不能用 EnableStatus=="disabled" 判定“已经失效”：解析失败、被用户手动
+	// 停用的文档同样是 disabled，却还没有 missing 标记。只有已经写过
+	// source_missing 的才跳过，否则会把“解析失败后又删了磁盘文件”的文档永远
+	// 留在 disabled 状态、进不了保留期。
+	if meta[types.MetaKeyLocalFolderSourceMissing] != nil {
 		result.Skipped++
 		return nil
 	}
@@ -1632,6 +1880,68 @@ func (s *DataSourceService) disableMissingLocalFolderFile(
 	return nil
 }
 
+// disableExcludedLocalFolderFile 处理“文件还在磁盘、但被当前规则排除”的文档。
+// 不设置 missing_since，因此不会被保留期清理；规则恢复后重新登记即可恢复召回。
+func (s *DataSourceService) disableExcludedLocalFolderFile(
+	ctx context.Context, ds *types.DataSource, item *types.FetchedItem, result *types.SyncResult,
+) error {
+	if item.ExternalID == "" || s.knowledgeService == nil || s.knowledgeService.GetRepository() == nil {
+		result.Skipped++
+		return nil
+	}
+	existing, err := s.knowledgeService.GetRepository().FindByDataSourceExternalID(
+		ctx, ds.TenantID, ds.KnowledgeBaseID, ds.ID, item.ExternalID,
+	)
+	if err != nil {
+		result.Failed++
+		logger.Errorf(ctx, "failed to look up excluded local file %s: %v", item.ExternalID, err)
+		return nil
+	}
+	if existing == nil {
+		result.Skipped++
+		return nil
+	}
+	meta := map[string]interface{}{}
+	if len(existing.Metadata) > 0 {
+		_ = json.Unmarshal(existing.Metadata, &meta)
+	}
+	if meta[types.MetaKeyLocalFolderExcluded] != nil && existing.EnableStatus == "disabled" {
+		result.Skipped++
+		return nil
+	}
+	delete(meta, types.MetaKeyLocalFolderSourceMissing)
+	delete(meta, MetaKeyLocalFolderMissingSince)
+	meta[types.MetaKeyLocalFolderExcluded] = "true"
+	if item.ExclusionReason != "" {
+		meta["local_folder_excluded_reason"] = item.ExclusionReason
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		result.Failed++
+		return nil
+	}
+	if err := s.knowledgeService.GetRepository().UpdateKnowledgeColumns(ctx, existing.ID, map[string]interface{}{
+		"enable_status": "disabled",
+		"metadata":      types.JSON(raw),
+		"updated_at":    time.Now(),
+	}); err != nil {
+		result.Failed++
+		logger.Errorf(ctx, "failed to mark local file excluded %s: %v", item.ExternalID, err)
+		return nil
+	}
+	result.Excluded++
+	if len(result.ExcludedItems) < maxSyncResultErrors {
+		result.ExcludedItems = append(result.ExcludedItems, types.SyncExcludedItem{
+			ExternalID: item.ExternalID,
+			Title:      existing.Title,
+			Reason:     item.ExclusionReason,
+		})
+	}
+	logger.Infof(ctx, "local file still exists but is excluded by current rules: %s (%s)",
+		item.LocalPath, item.ExclusionReason)
+	return nil
+}
+
 // applyFetchedItem writes a single fetched item into the knowledge base and
 // updates result counters. It is the shared core of the batch loop and the
 // streaming handler so item classification (deleted / empty / ingest outcome)
@@ -1642,6 +1952,11 @@ func (s *DataSourceService) applyFetchedItem(
 	ctx context.Context, ds *types.DataSource, item *types.FetchedItem,
 	tagIDs []string, result *types.SyncResult,
 ) (nonBlockingFailure bool, ingestErr error) {
+	// [local-folder] 二开：文件仍在磁盘、但被当前过滤规则排除。
+	// 与“源文件缺失”严格分开：保留索引与向量，停用召回，不进保留期清理。
+	if item.Excluded {
+		return false, s.disableExcludedLocalFolderFile(ctx, ds, item, result)
+	}
 	if item.IsDeleted {
 		// [local-folder] 二开：本地目录的源文件消失时按"源文件删除后"档位处理：
 		// 保留类档位（7/30/90/永久）只把文档置为失效（不参与召回、正文与向量保留），
@@ -1785,10 +2100,17 @@ func (s *DataSourceService) applyFetchedItem(
 		case errors.As(err, &appErr) && appErr.Code == werrors.ErrImportPrerequisiteMissing:
 			// A missing VLM/ASR prerequisite can never succeed on replay:
 			// the file waits for the operator to configure a model.
-			// Classify it as a permanent rejection — visible in the sync
-			// log, stream keeps going, cursor advances past it — so one
-			// image cannot abort the round and force every later sync to
-			// re-fetch the same items again (Tencent/WeKnora#4712).
+			// Local-folder vaults often carry thousands of pasted images; treating
+			// every one as a failure turns a healthy vault into "16k failed" and
+			// makes a real defect invisible. Record them as skipped with an
+			// actionable reason instead. Other connectors keep the old failure
+			// semantics so a single-file import still surfaces the missing model.
+			ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(item.FileName)), ".")
+			if ds.Type == types.ConnectorTypeLocalFolder && IsImageType(ext) {
+				result.Skipped++
+				recordSyncSkipReason(result, "image_requires_vlm", itemLabel)
+				return true, nil
+			}
 			result.Failed++
 			recordSyncError(result, types.SyncItemError{
 				Title:   itemLabel,
@@ -2065,7 +2387,12 @@ func (s *DataSourceService) processSyncStreaming(
 		forceFull = true
 	}
 	attempt, _ := asynq.GetRetryCount(ctx)
-	startCursor, err := streamStartCursor(ds, forceFull, attempt)
+	// Only an explicit ForceFull request drops the cursor on its first attempt.
+	// A data source whose *mode* is full still runs a full tree scan, but it must
+	// resume from the persisted fingerprint map; passing `forceFull` here made
+	// every scheduled full pass treat all files as new, re-ingesting them every
+	// five minutes (and re-queuing their document parsing).
+	startCursor, err := streamStartCursor(ds, payload.ForceFull, attempt)
 	if err != nil {
 		logger.Errorf(ctx, "failed to parse sync cursor: %v", err)
 		s.updateSyncRunResult(ctx, ds, syncLog, &types.SyncResult{}, nil,
@@ -2088,7 +2415,11 @@ func (s *DataSourceService) processSyncStreaming(
 	}
 
 	fullBaseline := startCursor
-	if forceFull {
+	// 只有"计划内的全量轮次"才沿用已持久化的基线：它用于删除对账，
+	// 同时让指纹表继续生效（未变化文件不重解析）。
+	// 显式"强制重建"（payload.ForceFull）必须从空游标开始，否则指纹会挡住重灌，
+	// 按钮按下去等于点了一次普通同步。
+	if forceFull && !payload.ForceFull {
 		if _, ok := sc.(datasource.FullStreamingConnector); ok {
 			baseline, cursorErr := ds.ParseSyncCursor()
 			if cursorErr != nil {
@@ -2120,7 +2451,28 @@ func (s *DataSourceService) processSyncStreaming(
 		return fetchErr
 	}
 
+	// [local-folder] 二开：把游标命中"内容未变"的条目计入 Total/Skipped。
+	// 这些条目连接器根本没 emit（走的是 RecordUnchangedItem 快路径），不补这一笔
+	// 的话"确实扫过 244 个文件、但一个都没变"的一轮会在日志里显示成 total=0，
+	// 用户无法区分"没扫到"和"扫到了没变化"。Skipped 字段的语义本来就是
+	// "items skipped (no changes)"。
+	if handler.unchangedItems > 0 {
+		result.Skipped += handler.unchangedItems
+		result.Total += handler.unchangedItems
+	}
+
 	resultJSON, _ := result.ToJSON()
+	// [local-folder] 二开：把扫描阶段被跳过的文件按类别/数量/示例带进同步结果。
+	// 这些不是失败，单独放在 result.skip_reasons 里，供日志抽屉展示；状态仍
+	// 由下面的 warnings 与 result.Failed 决定。
+	if ds.Type == types.ConnectorTypeLocalFolder && nextCursor != nil {
+		if reasons := localFolderCursorSkipReasons(nextCursor); len(reasons) > 0 {
+			result.SkipReasons = reasons
+			if b, merr := result.ToJSON(); merr == nil {
+				resultJSON = b
+			}
+		}
+	}
 	// When the stream completed without aborting and at least one in-scope item
 	// was already verified up to date via the cursor fast-path, a lingering
 	// per-item failure is a partial sync rather than a total outage. Keeping
@@ -2262,11 +2614,17 @@ func (s *DataSourceService) updateSyncRunResult(
 	if status == types.SyncLogStatusFailed {
 		if !wasPaused {
 			ds.Status = types.DataSourceStatusError
+			ds.ErrorRetryCount++
+			ds.ErrorRetryAt = timePtr(time.Now().UTC().Add(datasource.ErrorRetryDelay(ds.ErrorRetryCount)))
 		}
 	} else if wasPaused {
 		ds.Status = types.DataSourceStatusPaused
 	} else {
 		ds.Status = types.DataSourceStatusActive
+		// A successful/partial round clears the failure streak; the scheduler
+		// then treats the source as healthy again.
+		ds.ErrorRetryCount = 0
+		ds.ErrorRetryAt = nil
 	}
 	ds.ErrorMessage = errorMessage
 	dsResultJSON := resultJSON
@@ -2363,6 +2721,51 @@ func (s *DataSourceService) ValidateCredentials(ctx context.Context, connectorTy
 		Credentials: credentials,
 	}
 	return datasource.ValidateCredentials(ctx, connector, config)
+}
+
+// ValidateLocalFolderSettings validates a candidate settings map without
+// touching any saved row. The editor uses it while editing: after a directory
+// is renamed, a saved-row /validate would still read the old root and fail,
+// blocking /migrate-root before it could adopt the new path.
+func (s *DataSourceService) ValidateLocalFolderSettings(
+	ctx context.Context, settings map[string]interface{},
+) error {
+	connector, err := s.connectorRegistry.Get(types.ConnectorTypeLocalFolder)
+	if err != nil {
+		return err
+	}
+	config := &types.DataSourceConfig{
+		Type:     types.ConnectorTypeLocalFolder,
+		Settings: settings,
+	}
+	return connector.Validate(ctx, config)
+}
+
+// ListLocalFolderResourcesPreview lists the folders selectable under a candidate
+// local-folder root, built from the settings currently in the editor form.
+//
+// Step 2 of the editor lists the tree the user will pick from. Listing through
+// the saved row makes an edited root unusable: the row still carries the old
+// path, so after the directory is renamed the listing answers "Could not list
+// resources" and the editor never reaches /migrate-root. Reading the form's
+// settings instead keeps Step 2 consistent with the path the user just tested.
+func (s *DataSourceService) ListLocalFolderResourcesPreview(
+	ctx context.Context, settings map[string]interface{}, parentID string,
+) ([]types.Resource, error) {
+	connector, err := s.connectorRegistry.Get(types.ConnectorTypeLocalFolder)
+	if err != nil {
+		return nil, err
+	}
+	config := &types.DataSourceConfig{
+		Type:     types.ConnectorTypeLocalFolder,
+		Settings: settings,
+	}
+	// Validate first so a missing or unmounted root answers with the same
+	// message the "Test connection" button shows, instead of an empty tree.
+	if err := connector.Validate(ctx, config); err != nil {
+		return nil, err
+	}
+	return connector.ListResources(ctx, config, parentID)
 }
 
 // Helper functions
@@ -2511,27 +2914,31 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 	// read-only reference instead of copying the file into storage, so the
 	// document tracks the original file in place (same name, same location).
 	if item.LocalPath != "" {
-		// [local-folder] 二开：用户此前从界面移除过这份文件（软删行留了墓碑），
-		// 内容没变就不再登记回来；内容变了则丢墓碑按新文件重建。
-		if skipped, skipErr := s.skipUserRemovedLocalFolderDoc(ctx, ds, item); skipErr != nil {
-			return false, skipErr
-		} else if skipped {
-			return false, nil
-		}
-		// [local-folder] 二开：先尝试"认领"被解绑数据源留下的同路径文档行。
-		// 解绑默认保留索引，重新绑定同一目录时若直接登记会再插一份，列表与统计翻倍，
-		// 旧行还会因为指向已删数据源而打不开。认领把旧行改指向新数据源，按更新处理。
-		if adopted, adoptErr := s.adoptLocalFolderFile(ctx, ds, item, metadata); adoptErr != nil {
-			return false, adoptErr
-		} else if adopted {
-			s.sweepStaleSubtree(ctx, ds, item)
-			return true, nil
-		}
-		// [local-folder] 二开：同一目录内改名的文件按"更新"处理，而不是旧行失效 + 新行。
-		if renamed, renameErr := s.adoptLocalFolderRename(ctx, ds, item, metadata); renameErr != nil {
-			return false, renameErr
-		} else if renamed {
-			return true, nil
+		// C22：全新知识库首次绑定目录时没有墓碑/旧代文档/解绑遗留，
+		// 整轮跳过这三类逐文件查库；存量同步仍保留完整承接能力。
+		if s.localFolderNeedsClaim(ctx, ds) {
+			// [local-folder] 二开：用户此前从界面移除过这份文件（软删行留了墓碑），
+			// 内容没变就不再登记回来；内容变了则丢墓碑按新文件重建。
+			if skipped, skipErr := s.skipUserRemovedLocalFolderDoc(ctx, ds, item); skipErr != nil {
+				return false, skipErr
+			} else if skipped {
+				return false, nil
+			}
+			// [local-folder] 二开：先尝试"认领"被解绑数据源留下的同路径文档行。
+			// 解绑默认保留索引，重新绑定同一目录时若直接登记会再插一份，列表与统计翻倍，
+			// 旧行还会因为指向已删数据源而打不开。认领把旧行改指向新数据源，按更新处理。
+			if adopted, adoptErr := s.adoptLocalFolderFile(ctx, ds, item, metadata); adoptErr != nil {
+				return false, adoptErr
+			} else if adopted {
+				s.sweepStaleSubtree(ctx, ds, item)
+				return true, nil
+			}
+			// [local-folder] 二开：同一目录内改名的文件按"更新"处理，而不是旧行失效 + 新行。
+			if renamed, renameErr := s.adoptLocalFolderRename(ctx, ds, item, metadata); renameErr != nil {
+				return false, renameErr
+			} else if renamed {
+				return true, nil
+			}
 		}
 		ref := types.ExternalFileRef{
 			DataSourceID: ds.ID,
@@ -2758,4 +3165,21 @@ func bytesToFileHeader(data []byte, filename string) (*multipart.FileHeader, err
 func timePtr(t time.Time) *time.Time {
 	utc := t.UTC()
 	return &utc
+}
+
+// markDataSourceSyncError centralises the failure state used by every sync
+// exit path. Keeping the status as error preserves the UI signal, while the
+// persisted retry deadline lets the scheduler retry automatically instead of
+// requiring a human to press "sync now".
+func markDataSourceSyncError(ds *types.DataSource, wasPaused bool, message string) {
+	if ds == nil {
+		return
+	}
+	ds.ErrorMessage = message
+	if wasPaused {
+		return
+	}
+	ds.Status = types.DataSourceStatusError
+	ds.ErrorRetryCount++
+	ds.ErrorRetryAt = timePtr(time.Now().UTC().Add(datasource.ErrorRetryDelay(ds.ErrorRetryCount)))
 }

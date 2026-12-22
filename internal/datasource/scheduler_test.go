@@ -473,6 +473,40 @@ func TestScheduler_TriggerSync_NotFound(t *testing.T) {
 	}
 }
 
+func TestScheduler_TriggerSync_ErrorBeforeRetrySkipped(t *testing.T) {
+	repo := newFakeDataSourceRepo()
+	future := time.Now().UTC().Add(10 * time.Minute)
+	_ = repo.Create(context.Background(), &types.DataSource{
+		ID: "ds-error-wait", TenantID: 1,
+		Status: types.DataSourceStatusError, ErrorRetryAt: &future,
+	})
+
+	enqueuer := &fakeTaskEnqueuer{}
+	scheduler := NewScheduler(repo, newFakeSyncLogRepo(), enqueuer)
+	scheduler.triggerSync("ds-error-wait", 1)
+
+	if enqueuer.count.Load() != 0 {
+		t.Error("error source before retry deadline should not enqueue")
+	}
+}
+
+func TestScheduler_TriggerSync_ErrorDueEnqueues(t *testing.T) {
+	repo := newFakeDataSourceRepo()
+	past := time.Now().UTC().Add(-time.Minute)
+	_ = repo.Create(context.Background(), &types.DataSource{
+		ID: "ds-error-due", TenantID: 1,
+		Status: types.DataSourceStatusError, ErrorRetryAt: &past,
+	})
+
+	enqueuer := &fakeTaskEnqueuer{}
+	scheduler := NewScheduler(repo, newFakeSyncLogRepo(), enqueuer)
+	scheduler.triggerSync("ds-error-due", 1)
+
+	if enqueuer.count.Load() != 1 {
+		t.Errorf("error source past retry deadline should enqueue once, got %d", enqueuer.count.Load())
+	}
+}
+
 func (*fakeDataSourceRepo) PatchSyncSettings(context.Context, *types.DataSource, types.JSON, []string) error {
 	panic("unexpected PatchSyncSettings call")
 }

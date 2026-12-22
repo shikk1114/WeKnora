@@ -9,11 +9,13 @@ package localfolder
 import (
 	"fmt"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/Tencent/WeKnora/internal/datasource"
@@ -29,6 +31,7 @@ const (
 	SettingExcludeFolders    = "exclude_folders"
 	SettingExcludePatterns   = "exclude_patterns"
 	SettingMaxFileSizeMB     = "max_file_size_mb"
+	SettingMaxScanEntries    = "max_scan_entries"
 	SettingAllowNetworkPath  = "allow_network_path"
 )
 
@@ -46,9 +49,14 @@ var builtinIgnoredDirs = map[string]bool{
 
 // 扫描规模上限。本地目录可能包含几十万文件，设置上限避免一次同步拖垮进程。
 const (
-	maxScanEntries  = 200000
-	maxScanDepth    = 32
-	checkpointEvery = 50
+	defaultMaxScanEntries = 200000
+	maxScanEntriesMin     = 10000
+	maxScanEntriesMax     = 2000000
+	maxScanDepth          = 32
+	// 断点不能只按变更条数落盘：几十万小文件的扫描会在短时间内触发大量
+	// 整包游标写入。改为“条数 + 最短时间”双阈值，降低写放大。
+	checkpointEvery       = 200
+	checkpointMinInterval = 2 * time.Minute
 )
 
 type config struct {
@@ -60,6 +68,7 @@ type config struct {
 	excludePatterns []string        // 排除的文件名模式（小写 glob）
 	limit           int64           // 单文件大小上限（字节）
 	allowNetwork    bool            // 是否允许网络路径（UNC / 网络盘）
+	maxEntries      int             // 单轮扫描条目上限（默认 20 万）
 }
 
 // parseConfig 把 DataSourceConfig 解析成扫描配置，所有校验都收敛在这里。
@@ -96,6 +105,10 @@ func parseConfig(ds *types.DataSourceConfig) (config, error) {
 	if err != nil {
 		return config{}, err
 	}
+	maxEntries, err := scanEntryLimit(ds.Settings[SettingMaxScanEntries])
+	if err != nil {
+		return config{}, err
+	}
 	roots, err := collapseRoots(ds.ResourceIDs)
 	if err != nil {
 		return config{}, err
@@ -104,7 +117,7 @@ func parseConfig(ds *types.DataSourceConfig) (config, error) {
 		root: root, roots: roots,
 		include: include, exclude: exclude,
 		excludeFolders: folders, excludePatterns: patterns,
-		limit: limit, allowNetwork: allowNetwork,
+		limit: limit, allowNetwork: allowNetwork, maxEntries: maxEntries,
 	}, nil
 }
 
@@ -148,15 +161,21 @@ func normalizeRoot(raw string, allowNetwork bool) (string, error) {
 	return clean, nil
 }
 
-// isNetworkPath 识别 UNC 路径（\\server\share）与 \\?\UNC\ 形式。
-// Windows 映射盘符的网络盘在系统层面与本地盘无差别，这里无法区分，
-// 因此只拦能确定的 UNC；这是"留扩展口子、先不做网络盘"的折中。
+// isNetworkPath 识别 UNC 路径（\\server\share）、\\?\UNC\ 形式，
+// 以及 Windows 映射盘符（Z:\）。映射盘在文件 API 层与本地盘无差别，
+// 必须靠 GetDriveType 才能识别，否则“允许网络路径”开关形同虚设。
 func isNetworkPath(p string) bool {
 	if runtime.GOOS != "windows" {
 		return strings.HasPrefix(p, "//")
 	}
 	u := strings.ReplaceAll(p, "/", `\`)
-	return strings.HasPrefix(u, `\\`) && !strings.HasPrefix(u, `\\?\`)
+	if strings.HasPrefix(u, `\\?\UNC\`) {
+		return true
+	}
+	if strings.HasPrefix(u, `\\`) && !strings.HasPrefix(u, `\\?\`) {
+		return true
+	}
+	return isMappedNetworkDrive(u)
 }
 
 func isVolumeRoot(p string) bool {
@@ -235,6 +254,12 @@ func patternFilters(value any) ([]string, error) {
 		if p == "" {
 			continue
 		}
+		// Windows 用户常把通配符写成 `synthesis\*.md`。Go 的 path.Match 会把
+		// 反斜杠当转义符，`\*` 变成字面量星号，规则永远匹配不到。
+		// 本地目录模式的 `\` 实际是路径分隔符，因此归一化成 `/`，而不是丢掉。
+		p = strings.ReplaceAll(p, `\*`, "/*")
+		p = strings.ReplaceAll(p, `\?`, "/?")
+		p = strings.ReplaceAll(p, `\[`, "/[")
 		if _, err := filepath.Match(p, "x"); err != nil {
 			return nil, fmt.Errorf("%w: 文件名模式「%s」不合法", datasource.ErrInvalidConfig, v)
 		}
@@ -268,6 +293,37 @@ func stringList(value any) ([]string, error) {
 
 // sizeLimit 计算单文件上限：默认跟随系统 MAX_FILE_SIZE_MB，
 // 数据源只能调小不能调大，避免绕过全局上传限制。
+func scanEntryLimit(value any) (int, error) {
+	if value == nil {
+		return defaultMaxScanEntries, nil
+	}
+	v := 0
+	switch n := value.(type) {
+	case float64:
+		v = int(n)
+	case int:
+		v = n
+	case int64:
+		v = int(n)
+	case string:
+		if strings.TrimSpace(n) == "" {
+			return defaultMaxScanEntries, nil
+		}
+		parsed, err := strconv.Atoi(strings.TrimSpace(n))
+		if err != nil {
+			return 0, fmt.Errorf("%w: 扫描条目上限必须是整数", datasource.ErrInvalidConfig)
+		}
+		v = parsed
+	default:
+		return 0, fmt.Errorf("%w: 扫描条目上限类型不正确", datasource.ErrInvalidConfig)
+	}
+	if v < maxScanEntriesMin || v > maxScanEntriesMax {
+		return 0, fmt.Errorf("%w: 扫描条目上限需在 %d–%d 之间", datasource.ErrInvalidConfig,
+			maxScanEntriesMin, maxScanEntriesMax)
+	}
+	return v, nil
+}
+
 func sizeLimit(value any) (int64, error) {
 	system := utils.GetMaxFileSize()
 	switch v := value.(type) {
@@ -324,18 +380,78 @@ func (c config) ignoreDir(rel string) bool {
 		return true
 	}
 	lower := strings.ToLower(rel)
-	for _, f := range c.excludeFolders {
+	for _, raw := range c.excludeFolders {
+		f := strings.ToLower(strings.TrimSpace(raw))
+		if f == "" {
+			continue
+		}
+		// 不含 "/" 的是目录名：任何层级同名目录都应命中，面板文案是
+		// “名称或相对路径”。只做整路径前缀匹配会漏掉嵌套目录，例如
+		// 填写“三方系统参考资料”却匹配不到
+		// G-工银投资/1.【产品功能需求】/三方系统参考资料。
+		if !strings.Contains(f, "/") {
+			if base == f {
+				return true
+			}
+			continue
+		}
 		if lower == f || strings.HasPrefix(lower, f+"/") {
 			return true
 		}
 	}
-	return c.matchPattern(base)
+	return c.matchPattern(rel, base)
 }
 
-// matchPattern 用文件名模式做大小写不敏感匹配。
-func (c config) matchPattern(base string) bool {
+// exclusionReason 判断一个仍然存在于磁盘上的旧文件，为什么没有出现在本轮扫描。
+// 只用于删除对账：命中规则的文件应标“已排除”，不能标“源文件缺失”。
+func (c config) exclusionReason(rel string, info os.FileInfo) string {
+	parts := strings.Split(rel, "/")
+	if len(parts) > maxScanDepth {
+		return "too_deep"
+	}
+	// [local-folder] 二开：文件本身或任一父目录带 Windows 隐藏/系统属性时，
+	// 扫描器在 walk 阶段就直接跳过，既不入库也不产生事件。这里必须给出明确的
+	// 排除原因，否则对账会把它当成"本轮瞬时漏扫"而保留原状态——结果是隐藏后
+	// 的文档仍然带 enabled 继续被召回，与"隐藏即离开检索范围"的语义相反。
+	// 取消隐藏后文件重新出现在扫描结果里，会走正常的更新/认领路径自动恢复。
+	for i := 1; i <= len(parts); i++ {
+		hidden := filepath.Join(c.root, filepath.FromSlash(strings.Join(parts[:i], "/")))
+		if isHiddenAttr(hidden) {
+			return "excluded_hidden"
+		}
+	}
+	for i := 1; i < len(parts); i++ {
+		if c.ignoreDir(strings.Join(parts[:i], "/")) {
+			return "excluded_folder"
+		}
+	}
+	base := strings.ToLower(parts[len(parts)-1])
+	if c.matchPattern(rel, base) {
+		return "excluded_name"
+	}
+	if !c.includes(base) {
+		return "extension"
+	}
+	if c.limit > 0 && info.Size() > c.limit {
+		return "too_large"
+	}
+	if info.Size() == 0 {
+		return "empty"
+	}
+	return ""
+}
+
+// matchPattern 做大小写不敏感匹配。
+// 不含分隔符的模式只匹配文件名（兼容旧配置：*.draft.* 同时挡住各级目录里的草稿）；
+// 含 "/" 的模式按相对路径匹配（如 docs/*.docx），支持按目录限定。
+func (c config) matchPattern(rel, base string) bool {
+	rel = strings.ToLower(filepath.ToSlash(rel))
 	for _, p := range c.excludePatterns {
-		if ok, _ := filepath.Match(p, base); ok {
+		target := base
+		if strings.Contains(p, "/") {
+			target = rel
+		}
+		if ok, _ := pathpkg.Match(p, target); ok {
 			return true
 		}
 	}
@@ -364,6 +480,33 @@ func posixRel(root, abs string) (string, error) {
 
 func fileStamp(info os.FileInfo) string {
 	return strconv.FormatInt(info.ModTime().UnixNano(), 10) + ":" + strconv.FormatInt(info.Size(), 10)
+}
+
+// ExcludedPath 是“保存新过滤规则后会被挡在扫描范围外”的一篇已登记文档。
+// 供保存前影响面预览使用：这里只做只读 stat，不写游标、不动索引。
+type ExcludedPath struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
+// ExcludedPaths 用候选 settings 对已登记相对路径做一次只读分类。
+// 只返回“文件仍在磁盘、但会被新规则挡住”的条目；已物理删除的条目不算在内。
+func ExcludedPaths(settings map[string]interface{}, paths []string) ([]ExcludedPath, error) {
+	cfg, err := parseConfig(&types.DataSourceConfig{Settings: settings})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ExcludedPath, 0)
+	for _, p := range paths {
+		info, statErr := os.Stat(filepath.Join(cfg.root, filepath.FromSlash(p)))
+		if statErr != nil {
+			continue
+		}
+		if reason := cfg.exclusionReason(p, info); reason != "" {
+			out = append(out, ExcludedPath{Path: p, Reason: reason})
+		}
+	}
+	return out, nil
 }
 
 // collapseRoots 把"选了父目录又选了子目录"折叠成父目录，避免同一文件被扫两遍。

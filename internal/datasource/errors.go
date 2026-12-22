@@ -17,6 +17,11 @@ var (
 	ErrDataSourceNotFound  = errors.New("data source not found")
 	ErrDataSourceInvalid   = errors.New("data source configuration is invalid")
 	ErrDataSourceNotActive = errors.New("data source is not active")
+	ErrSyncAlreadyRunning  = errors.New("data source sync is already running")
+	// [local-folder] 二开：强制重建是"忽略游标全量重灌"，一次就能把整库重新
+	// 解析一遍。用户连点时每次都真的重灌，成本与重复劳动都不该发生，所以加
+	// 冷却窗口：窗口内再次提交直接拒绝，并把剩余等待时间写进错误里。
+	ErrForceRebuildTooSoon = errors.New("force rebuild is cooling down")
 
 	// Configuration errors
 	ErrInvalidConfig      = errors.New("invalid configuration")

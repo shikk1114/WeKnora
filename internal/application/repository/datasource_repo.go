@@ -157,12 +157,14 @@ func (r *DataSourceRepository) UpdateSyncState(ctx context.Context, ds *types.Da
 		Model(&types.DataSource{}).
 		Where("id = ?", ds.ID).
 		Updates(map[string]interface{}{
-			"status":           status,
-			"last_sync_at":     ds.LastSyncAt,
-			"last_sync_cursor": ds.LastSyncCursor,
-			"last_sync_result": ds.LastSyncResult,
-			"error_message":    ds.ErrorMessage,
-			"updated_at":       time.Now().UTC(),
+			"status":            status,
+			"last_sync_at":      ds.LastSyncAt,
+			"last_sync_cursor":  ds.LastSyncCursor,
+			"last_sync_result":  ds.LastSyncResult,
+			"error_message":     ds.ErrorMessage,
+			"error_retry_count": ds.ErrorRetryCount,
+			"error_retry_at":    ds.ErrorRetryAt,
+			"updated_at":        time.Now().UTC(),
 		}).Error; err != nil {
 		return err
 	}
@@ -182,11 +184,14 @@ func (r *DataSourceRepository) Delete(ctx context.Context, id string) error {
 	return nil
 }
 
-// FindActive retrieves all active data sources (used for scheduling)
+// FindActive retrieves all data sources that should have a cron entry: active
+// sources plus error sources that are waiting for an automatic retry. Error
+// sources used to be excluded here, which is why one failed run permanently
+// disabled scheduled sync until a human pressed "sync now".
 func (r *DataSourceRepository) FindActive(ctx context.Context) ([]*types.DataSource, error) {
 	var dataSources []*types.DataSource
 	if err := r.db.WithContext(ctx).
-		Where("status = ?", types.DataSourceStatusActive).
+		Where("status IN ?", []string{types.DataSourceStatusActive, types.DataSourceStatusError}).
 		Where("deleted_at IS NULL").
 		Where("sync_schedule != ''").
 		Order("created_at DESC").

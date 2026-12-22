@@ -34,6 +34,8 @@ type DataSourceResponse struct {
 	LastSyncCursor       json.RawMessage      `json:"last_sync_cursor,omitempty"`
 	LastSyncResult       json.RawMessage      `json:"last_sync_result,omitempty"`
 	ErrorMessage         string               `json:"error_message,omitempty"`
+	ErrorRetryCount      int                  `json:"error_retry_count,omitempty"`
+	ErrorRetryAt         *time.Time           `json:"error_retry_at,omitempty"`
 	SyncLogRetentionDays int                  `json:"sync_log_retention_days"`
 	CreatedAt            time.Time            `json:"created_at"`
 	UpdatedAt            time.Time            `json:"updated_at"`
@@ -88,6 +90,8 @@ func NewDataSourceResponse(ds *types.DataSource) *DataSourceResponse {
 		LastSyncCursor:       json.RawMessage(ds.LastSyncCursor),
 		LastSyncResult:       json.RawMessage(ds.LastSyncResult),
 		ErrorMessage:         ds.ErrorMessage,
+		ErrorRetryCount:      ds.ErrorRetryCount,
+		ErrorRetryAt:         ds.ErrorRetryAt,
 		SyncLogRetentionDays: ds.SyncLogRetentionDays,
 		CreatedAt:            ds.CreatedAt,
 		UpdatedAt:            ds.UpdatedAt,

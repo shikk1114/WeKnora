@@ -340,13 +340,22 @@ func RegisterDataSourceRoutes(
 
 		// Connection and resource management — Admin+
 		ds.POST("/:id/validate", g.Admin(), handler.ValidateConnection)
+		ds.POST("/validate-local-folder", g.Admin(), handler.ValidateLocalFolderSettings)
+		// Step 2 of the local-folder editor lists through the settings in the
+		// form, so a renamed root can be picked from before /migrate-root. — Admin+
+		ds.POST("/local-folder-resources", g.Admin(), handler.PreviewLocalFolderResources)
 		ds.GET("/:id/resources", g.Admin(), handler.ListAvailableResources)
 		ds.POST("/:id/resource-ancestors", g.Admin(), handler.ResolveResourceAncestors)
 
 		// Sync management — Admin+
 		ds.POST("/:id/sync", g.Admin(), handler.ManualSync)
+		// [local-folder] 二开：低频维护动作，scope=all 强制重建索引 / scope=failed 只补跑失败文档
+		ds.POST("/:id/rebuild", g.Admin(), handler.Rebuild)
 		ds.POST("/:id/purge-missing", g.Admin(), handler.PurgeMissingDocuments)
 		ds.GET("/:id/missing-count", g.Viewer(), handler.CountMissingDocuments)
+		ds.GET("/:id/local-folder-status", g.Viewer(), handler.LocalFolderStatus)
+		ds.POST("/:id/filter-impact", g.Admin(), handler.PreviewLocalFolderFilterImpact)
+		ds.POST("/:id/migrate-root", g.Admin(), handler.MigrateLocalFolderRoot)
 		ds.POST("/:id/pause", g.Admin(), handler.PauseDataSource)
 		ds.POST("/:id/resume", g.Admin(), handler.ResumeDataSource)
 

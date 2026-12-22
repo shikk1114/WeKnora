@@ -2,8 +2,10 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/Tencent/WeKnora/internal/datasource"
 	"github.com/Tencent/WeKnora/internal/handler/dto"
@@ -148,6 +150,7 @@ func (h *DataSourceHandler) GetDataSource(c *gin.Context) {
 		return
 	}
 
+	h.sanitizeLocalFolderErrors(ctx, []*types.DataSource{ds})
 	c.JSON(http.StatusOK, dto.NewDataSourceResponse(ds))
 }
 
@@ -186,6 +189,7 @@ func (h *DataSourceHandler) ListDataSources(c *gin.Context) {
 	if dataSources == nil {
 		dataSources = make([]*types.DataSource, 0)
 	}
+	h.sanitizeLocalFolderErrors(ctx, dataSources)
 	c.JSON(http.StatusOK, dto.NewDataSourceResponses(dataSources))
 }
 
@@ -342,6 +346,81 @@ func (h *DataSourceHandler) ValidateCredentials(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "connected"})
 }
 
+// ValidateLocalFolderSettings godoc
+// @Summary Validate candidate local-folder settings without persisting them
+// @Description Used by the editor's "Test Connection" button. Editing a data
+// source must validate the root currently typed into the form, not the old
+// root still stored on the row; otherwise a renamed/moved folder can never be
+// migrated because the test fails before /migrate-root is called.
+// @Tags DataSource
+// @Param request body LocalFolderFilterImpactRequest true "candidate settings"
+// @Success 200 {object} map[string]string
+// @Failure 400 {object} map[string]string
+// @Router /datasource/validate-local-folder [post]
+func (h *DataSourceHandler) ValidateLocalFolderSettings(c *gin.Context) {
+	ctx := c.Request.Context()
+	tenantID := h.getTenantID(c)
+	if tenantID == 0 {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	var req LocalFolderFilterImpactRequest
+	if err := c.ShouldBindJSON(&req); err != nil || len(req.Settings) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request: settings is required"})
+		return
+	}
+	if err := h.service.ValidateLocalFolderSettings(ctx, req.Settings); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "connected"})
+}
+
+// PreviewLocalFolderResources lists the folders a candidate local-folder
+// configuration would expose, without reading the saved data source. Step 2 of
+// the editor uses it so an edited root is listed through the form's path rather
+// than the not-yet-migrated stored one.
+//
+// @Summary Preview resources of a candidate local-folder configuration
+// @Description List selectable folders under the root in the supplied settings. Nothing is persisted; the saved data source is not read or modified.
+// @Tags DataSource
+// @Accept json
+// @Produce json
+// @Param request body localFolderResourcesRequest true "Candidate settings and optional parent"
+// @Success 200 {object} []types.Resource
+// @Failure 400 {object} map[string]string
+// @Router /datasource/local-folder-resources [post]
+func (h *DataSourceHandler) PreviewLocalFolderResources(c *gin.Context) {
+	ctx := c.Request.Context()
+	tenantID := h.getTenantID(c)
+	if tenantID == 0 {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	var req localFolderResourcesRequest
+	if err := c.ShouldBindJSON(&req); err != nil || len(req.Settings) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request: settings is required"})
+		return
+	}
+	resources, err := h.service.ListLocalFolderResourcesPreview(ctx, req.Settings, req.ParentID)
+	if err != nil {
+		// Local-folder errors are the user's own path problems (missing,
+		// unmounted, not a directory); surfacing them is what tells the user
+		// which path to fix. No remote credentials are involved.
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if resources == nil {
+		resources = make([]types.Resource, 0)
+	}
+	c.JSON(http.StatusOK, resources)
+}
+
+type localFolderResourcesRequest struct {
+	Settings map[string]interface{} `json:"settings"`
+	ParentID string                 `json:"parent_id"`
+}
+
 // @Summary List available resources in data source
 // @Description List resources available for sync in the external system. Pass parent_id to lazily load the direct children of a resource (used for large hierarchical sources such as Feishu wiki).
 // @Tags DataSource
@@ -461,11 +540,107 @@ func (h *DataSourceHandler) ManualSync(c *gin.Context) {
 
 	syncLog, err := h.service.ManualSync(ctx, id)
 	if err != nil {
+		if errors.Is(err, datasource.ErrSyncAlreadyRunning) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
 	c.JSON(http.StatusOK, syncLog)
+}
+
+// RebuildRequest 强制重建请求体。
+type RebuildRequest struct {
+	// Scope=all（默认）整源强制重新解析；Scope=failed 只补跑解析失败的文档。
+	Scope string `json:"scope"`
+}
+
+// Rebuild godoc
+// @Summary 强制重建索引 / 补跑失败文档
+// @Description scope=all 丢掉游标把全部文件重新解析；scope=failed 只重试解析失败的文档。
+// @Tags DataSource
+// @Param id path string true "Data source ID" extensions(x-agent=data_source_id)
+// @Param body body RebuildRequest false "重建范围"
+// @Success 200 {object} map[string]interface{}
+// @Router /datasource/{id}/rebuild [post]
+func (h *DataSourceHandler) Rebuild(c *gin.Context) {
+	ctx := c.Request.Context()
+	tenantID := h.getTenantID(c)
+	if tenantID == 0 {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	id := c.Param("id")
+	ds, status, msg := h.getOwnedDataSource(ctx, tenantID, id)
+	if status != http.StatusOK {
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+
+	var req RebuildRequest
+	if c.Request.ContentLength > 0 {
+		_ = c.ShouldBindJSON(&req)
+	}
+
+	switch req.Scope {
+	case "", "all":
+		syncLog, err := h.service.ForceRebuild(ctx, id)
+		if err != nil {
+			if errors.Is(err, datasource.ErrSyncAlreadyRunning) {
+				c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+				return
+			}
+			// 冷却期内重复提交：429，让前端能用"稍后再试"的口径提示，
+			// 而不是当成配置错误。
+			if errors.Is(err, datasource.ErrForceRebuildTooSoon) {
+				c.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
+				return
+			}
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"success": true, "scope": "all", "sync_log": syncLog,
+			"message": "已提交强制重建，进度可在同步日志中查看",
+		})
+	case "failed":
+		if ds.Type != types.ConnectorTypeLocalFolder {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "补跑失败文档目前只支持本地目录数据源"})
+			return
+		}
+		n, err := h.service.RetryFailedDocuments(ctx, id)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "scope": "failed", "reparsed": n})
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "scope 只支持 all 或 failed"})
+	}
+}
+
+// sanitizeLocalFolderErrors 对非管理员隐去本地目录绝对路径。
+// 服务端日志仍保留完整错误，排障不受影响；界面只需要“根目录不可访问”这类结论。
+func (h *DataSourceHandler) sanitizeLocalFolderErrors(ctx context.Context, dataSources []*types.DataSource) {
+	if types.TenantRoleFromContext(ctx).Level() >= types.TenantRoleAdmin.Level() {
+		return
+	}
+	for _, ds := range dataSources {
+		if ds == nil || ds.Type != types.ConnectorTypeLocalFolder || ds.ErrorMessage == "" {
+			continue
+		}
+		msg := ds.ErrorMessage
+		cfg, err := ds.ParseConfig()
+		if err == nil && cfg != nil {
+			if root, ok := cfg.Settings["root_path"].(string); ok && strings.TrimSpace(root) != "" {
+				msg = strings.ReplaceAll(msg, root, "<本地目录>")
+				msg = strings.ReplaceAll(msg, strings.TrimSpace(root), "<本地目录>")
+			}
+		}
+		ds.ErrorMessage = msg
+	}
 }
 
 // PurgeMissingDocumentsRequest 是"清理失效文档"的请求体。
@@ -504,6 +679,110 @@ func (h *DataSourceHandler) PurgeMissingDocuments(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"success": true, "purged": purged, "dry_run": req.DryRun})
+}
+
+// LocalFolderStatus godoc
+// @Summary 本地目录失效/已排除文档汇总
+// @Description 返回失效与已排除数量；带 limit 时返回前 limit 条明细，供卡片和清理确认框使用。
+// @Tags DataSource
+// @Param id path string true "Data source ID" extensions(x-agent=data_source_id)
+// @Param limit query int false "返回明细条数，0 表示只返回计数"
+// @Success 200 {object} map[string]interface{}
+// @Router /datasource/{id}/local-folder-status [get]
+func (h *DataSourceHandler) LocalFolderStatus(c *gin.Context) {
+	ctx := c.Request.Context()
+	tenantID := h.getTenantID(c)
+	if tenantID == 0 {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	id := c.Param("id")
+	if _, status, msg := h.getOwnedDataSource(ctx, tenantID, id); status != http.StatusOK {
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "0"))
+	if limit < 0 {
+		limit = 0
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	status, err := h.service.GetLocalFolderStatus(ctx, id, limit)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": status})
+}
+
+// LocalFolderFilterImpactRequest 保存前影响面预览：只传候选 settings。
+type LocalFolderFilterImpactRequest struct {
+	Settings map[string]interface{} `json:"settings"`
+}
+
+// PreviewLocalFolderFilterImpact godoc
+// @Summary 预览新过滤规则会排除多少篇已登记文档
+// @Tags DataSource
+// @Param id path string true "Data source ID"
+// @Param request body LocalFolderFilterImpactRequest true "候选设置"
+// @Success 200 {object} map[string]interface{}
+// @Router /datasource/{id}/filter-impact [post]
+func (h *DataSourceHandler) PreviewLocalFolderFilterImpact(c *gin.Context) {
+	ctx := c.Request.Context()
+	tenantID := h.getTenantID(c)
+	if tenantID == 0 {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	id := c.Param("id")
+	if _, status, msg := h.getOwnedDataSource(ctx, tenantID, id); status != http.StatusOK {
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	var req LocalFolderFilterImpactRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request"})
+		return
+	}
+	impact, err := h.service.PreviewLocalFolderFilterImpact(ctx, id, req.Settings)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": impact})
+}
+
+// MigrateLocalFolderRoot godoc
+// @Summary 根目录迁移：按相对路径承接旧文档
+// @Tags DataSource
+// @Param id path string true "Data source ID"
+// @Param request body LocalFolderFilterImpactRequest true "新设置（至少含 root_path）"
+// @Success 200 {object} map[string]interface{}
+// @Router /datasource/{id}/migrate-root [post]
+func (h *DataSourceHandler) MigrateLocalFolderRoot(c *gin.Context) {
+	ctx := c.Request.Context()
+	tenantID := h.getTenantID(c)
+	if tenantID == 0 {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	id := c.Param("id")
+	if _, status, msg := h.getOwnedDataSource(ctx, tenantID, id); status != http.StatusOK {
+		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	var req LocalFolderFilterImpactRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request"})
+		return
+	}
+	adopted, missing, err := h.service.MigrateLocalFolderRoot(ctx, id, req.Settings)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "adopted": adopted, "missing": missing})
 }
 
 // CountMissingDocuments godoc

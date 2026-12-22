@@ -25,6 +25,36 @@ type cursor struct {
 	// Warnings 记录本轮"跳过但没有失败"的情况（无权限目录、超长路径等），
 	// 由 service 写进同步日志，避免用户只看到计数却不知道原因。
 	Warnings []string `json:"warnings,omitempty"`
+	// SkipReasons 是同一批跳过原因的机器可读版本：类别、数量、示例路径。
+	// 它与 Warnings 分开，避免把"不支持格式"这类正常情况升级成部分成功。
+	SkipReasons []types.SyncSkipReason `json:"skip_reasons,omitempty"`
+	// Failed 记录单文件解析/入库失败的退避状态：同内容在 NextAt 之前不再重试，
+	// 避免被 Office 占用或损坏的文件每 5 分钟硬重试一次。
+	Failed map[string]failedFile `json:"failed,omitempty"`
+	// Excluded 记录“文件仍在磁盘、但被当前规则挡在扫描外”的路径指纹。
+	// 用于只发一次 excluded 事件；规则恢复后扫描会主动清除并重新登记。
+	Excluded map[string]string `json:"excluded,omitempty"`
+}
+
+type failedFile struct {
+	// Attempts 是连续失败次数，成功后整条记录删除。
+	Attempts int `json:"attempts"`
+	// Fingerprint 是失败时的 mtime+size；内容变了应立即重试，不受退避限制。
+	Fingerprint string    `json:"fingerprint,omitempty"`
+	NextAt      time.Time `json:"next_at"`
+}
+
+// failureRetryDelay 返回第 n 次连续失败后的等待时间。
+// 首次就给 30 分钟：默认 5 分钟一轮，若只等 5 分钟等于没退避。
+func failureRetryDelay(attempt int) time.Duration {
+	switch {
+	case attempt <= 1:
+		return 30 * time.Minute
+	case attempt == 2:
+		return 2 * time.Hour
+	default:
+		return 6 * time.Hour
+	}
 }
 
 func hashScope(seed string) string {
@@ -50,13 +80,33 @@ func decodeCursor(old *types.SyncCursor) (cursor, error) {
 			}
 		}
 	}
+	for p := range c.Failed {
+		if normalized, err := normalizeRel(p); err != nil || normalized != p {
+			return cursor{}, fmt.Errorf("%w: 本地目录失败重试游标包含非法路径", datasource.ErrInvalidConfig)
+		}
+	}
+	for p := range c.Excluded {
+		if normalized, err := normalizeRel(p); err != nil || normalized != p {
+			return cursor{}, fmt.Errorf("%w: 本地目录排除游标包含非法路径", datasource.ErrInvalidConfig)
+		}
+	}
 	if c.Files == nil {
 		c.Files = make(map[string]string)
+	}
+	if c.Failed == nil {
+		c.Failed = make(map[string]failedFile)
+	}
+	if c.Excluded == nil {
+		c.Excluded = make(map[string]string)
 	}
 	return c, nil
 }
 
-// prepareCursor 绑定作用域；full=true 时把上一轮清单留作删除基线。
+// prepareCursor 绑定作用域；full=true 时额外留一份删除基线。
+//
+// [local-folder] 二开：全量模式不能再清空 Files 指纹表。以前这里 `c.Files = 空`
+// 导致每一轮全量都把全部文件当新文件重新登记，已入库文档被整批重新解析；
+// 现在全量只负责"扫全树 + 对账删除"，逐文件是否重解析仍由 mtime:size 指纹决定。
 func prepareCursor(old *types.SyncCursor, scope string, full bool) (cursor, error) {
 	c, err := decodeCursor(old)
 	if err != nil {
@@ -69,8 +119,11 @@ func prepareCursor(old *types.SyncCursor, scope string, full bool) (cursor, erro
 	}
 	c.Scope = scope
 	if full && !c.FullSync {
-		c.FullSyncBaseline = maps.Clone(c.Files)
-		c.Files = make(map[string]string)
+		// 只在进入全量轮次时拍一次基线，供本轮删除对账使用；
+		// Files 必须原样保留，否则指纹比对失效、全部文件被重新登记。
+		if c.FullSyncBaseline == nil {
+			c.FullSyncBaseline = maps.Clone(c.Files)
+		}
 		c.FullSync = true
 	}
 	return c, nil

@@ -1942,13 +1942,25 @@ func (h *KnowledgeHandler) DeleteKnowledge(c *gin.Context) {
 				c.Error(errors.NewBadRequestError(pathErr.Error()))
 				return
 			}
-			if trashErr := trash.Move(sourcePath); trashErr != nil {
-				logger.Errorf(ctx, "[local-folder] move %s to recycle bin failed: %v", sourcePath, trashErr)
+			// 源文件可能已在资源管理器里被删除：此时回收站移动必然失败，
+			// 但知识库条目仍应允许删除。先 Lstat，只有真实存在才走回收站；
+			// 其他 I/O 错误仍返回，避免把权限问题误当成"文件不存在"。
+			if _, statErr := os.Lstat(sourcePath); statErr == nil {
+				if trashErr := trash.Move(sourcePath); trashErr != nil {
+					logger.Errorf(ctx, "[local-folder] move %s to recycle bin failed: %v", sourcePath, trashErr)
+					c.Error(errors.NewBadRequestError(
+						"移入回收站失败，请改用\"仅从知识库移除\"或在文件管理器中手动删除：" + trashErr.Error()))
+					return
+				}
+				logger.Infof(ctx, "[local-folder] moved %s to recycle bin", sourcePath)
+			} else if os.IsNotExist(statErr) {
+				logger.Warnf(ctx, "[local-folder] source file already gone, skip recycle bin: %s", sourcePath)
+			} else {
+				logger.Errorf(ctx, "[local-folder] stat source file before recycle bin failed: %s: %v", sourcePath, statErr)
 				c.Error(errors.NewBadRequestError(
-					"移入回收站失败，请改用\"仅从知识库移除\"或在文件管理器中手动删除：" + trashErr.Error()))
+					"无法检查源文件状态，未执行回收站删除：" + statErr.Error()))
 				return
 			}
-			logger.Infof(ctx, "[local-folder] moved %s to recycle bin", sourcePath)
 		} else {
 			if archErr := h.archiveLocalFolderDoc(effCtx, knowledge); archErr != nil {
 				logger.Errorf(ctx, "[local-folder] archive removed document failed: %v", archErr)

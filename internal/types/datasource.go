@@ -127,6 +127,15 @@ type DataSource struct {
 	// Error message if status is "error"
 	ErrorMessage string `json:"error_message"`
 
+	// Consecutive sync failures since the last successful run. Used by the
+	// scheduler to back off automatic retries instead of hammering a broken
+	// source every cron tick.
+	ErrorRetryCount int `json:"error_retry_count,omitempty" gorm:"default:0"`
+
+	// Earliest time the scheduler may retry an error-state source. Nil means
+	// retry on the next tick.
+	ErrorRetryAt *time.Time `json:"error_retry_at,omitempty"`
+
 	// Number of days to keep sync logs (default: 30)
 	SyncLogRetentionDays int `json:"sync_log_retention_days" gorm:"default:30"`
 
@@ -362,6 +371,12 @@ type FetchedItem struct {
 	// Whether the item was deleted in the source
 	IsDeleted bool `json:"is_deleted"`
 
+	// [local-folder] 二开：文件仍在磁盘上，但当前过滤规则把它挡在扫描范围外。
+	// 它与 IsDeleted 互斥：已排除文档保留索引、停用召回，不进保留期清理；
+	// 规则恢复后重新登记并恢复召回。
+	Excluded        bool   `json:"excluded,omitempty"`
+	ExclusionReason string `json:"exclusion_reason,omitempty"`
+
 	// Source resource ID (e.g., folder ID this document belongs to)
 	SourceResourceID string `json:"source_resource_id"`
 
@@ -464,6 +479,15 @@ type SyncCursor struct {
 	LastSchemaHash string `json:"last_schema_hash"`
 }
 
+// SyncSkipReason describes files the scanner intentionally skipped, with a
+// bounded sample of relative paths. Unlike per-item failures these do not make
+// the sync fail, but users need to know why files did not enter the KB.
+type SyncSkipReason struct {
+	Key     string   `json:"key"`
+	Count   int      `json:"count"`
+	Samples []string `json:"samples,omitempty"`
+}
+
 // SyncResult summarizes the outcome of a sync operation
 type SyncResult struct {
 	// Total items processed
@@ -484,9 +508,20 @@ type SyncResult struct {
 	// Items that failed
 	Failed int `json:"failed"`
 
+	// Scan-level skip reasons (unsupported extension, too large, hidden, etc.).
+	// These are not per-document failures; they explain why files never entered
+	// the pipeline.
+	SkipReasons []SyncSkipReason `json:"skip_reasons,omitempty"`
+
 	// Deleted items whose KB deletion failed (a subset of Failed). Past the
 	// connector cursor, so normally only a later full sync retries them.
 	DeletionFailed int `json:"deletion_failed,omitempty"`
+
+	// [local-folder] 二开：因过滤规则收窄而退出扫描范围、但仍保留索引的文档数。
+	Excluded int `json:"excluded,omitempty"`
+
+	// 已排除文档样本（capped），用于同步日志与影响面核对。
+	ExcludedItems []SyncExcludedItem `json:"excluded_items,omitempty"`
 
 	// Per-item failure samples (capped), shown in the sync-log UI.
 	Errors []SyncItemError `json:"errors,omitempty"`
@@ -506,6 +541,11 @@ const MetaKeySelectedResourceDeleted = "selected_resource_deleted"
 // 它把"源文件不在了"与"用户手动停用了这篇文档"区分开：
 // 只有带这个标记的文档，才会在源文件回到原路径时被同步自动恢复。
 const MetaKeyLocalFolderSourceMissing = "local_folder_source_missing"
+
+// [local-folder] 二开：文件仍在磁盘上，但被当前过滤规则排除。
+// 与 source_missing 互斥：excluded 只停用召回、保留索引，不计入保留期清理；
+// 规则恢复后同步会清除该标记并恢复召回。
+const MetaKeyLocalFolderExcluded = "local_folder_excluded"
 
 // [local-folder] 二开：登记引用时把数据源的根目录一起写进文档 metadata。
 // 解绑后重新绑定同一目录时，只有根目录一致才"认领"遗留文档行（改指向、不新增），
@@ -537,6 +577,50 @@ type SyncDeletedItem struct {
 	ExternalID       string `json:"external_id,omitempty"`
 	SourceResourceID string `json:"source_resource_id,omitempty"`
 	Title            string `json:"title,omitempty"`
+}
+
+// SyncExcludedItem is one document that left the scan scope because of a
+// current filter, while its source file is still on disk.
+type SyncExcludedItem struct {
+	ExternalID string `json:"external_id,omitempty"`
+	Title      string `json:"title,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+// LocalFolderDocument 描述一篇本地目录文档在“失效/已排除”维度上的状态。
+type LocalFolderDocument struct {
+	ID             string `json:"id"`
+	Title          string `json:"title"`
+	ExternalID     string `json:"external_id"`
+	LocalPath      string `json:"local_path"`
+	State          string `json:"state"` // missing | excluded
+	MissingSince   string `json:"missing_since,omitempty"`
+	ExcludedReason string `json:"excluded_reason,omitempty"`
+	Expired        bool   `json:"expired"`
+}
+
+// LocalFolderImpact 是保存新过滤规则前的只读影响面预览。
+type LocalFolderImpact struct {
+	Excluded int                     `json:"excluded"`
+	Items    []LocalFolderImpactItem `json:"items,omitempty"`
+}
+
+type LocalFolderImpactItem struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
+// LocalFolderStatus 是数据源卡片与清理确认框共用的一次性汇总。
+type LocalFolderStatus struct {
+	Missing       int `json:"missing"`
+	Excluded      int `json:"excluded"`
+	Expired       int `json:"expired"`
+	RetentionDays int `json:"retention_days"`
+	// NextExpiryAt 是最近一篇“尚未到期”的失效文档的到期时间（RFC3339）。
+	// 清理干跑返回 0 时，界面用它解释“还要等多久”，而不是只给一句没有到期文档。
+	NextExpiryAt string                `json:"next_expiry_at,omitempty"`
+	Items        []LocalFolderDocument `json:"items,omitempty"`
+	Total        int                   `json:"total"`
 }
 
 // SyncItemError is one user-facing failure sample. It carries a stable i18n

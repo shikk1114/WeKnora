@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/Tencent/WeKnora/internal/datasource/connector/localfolder"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
 )
@@ -37,6 +39,68 @@ const (
 	// 与上游通用的 sync_deletions 开关区分开，本地目录只用这一个值表达"立即删除"。
 	LocalFolderImmediatePurge = -1
 )
+
+// localFolderClaimState 在一次同步内惰性判断“是否需要做认领/墓碑/改名查询”。
+// 全新知识库首次绑定目录时这三类查询没有历史可命中，逐文件查库纯属浪费（C22）。
+type localFolderClaimState struct {
+	once   sync.Once
+	needed bool
+}
+
+type localFolderClaimStateKey struct{}
+
+// withLocalFolderClaimState 给本轮同步挂一个只判断一次的认领状态。
+func withLocalFolderClaimState(ctx context.Context, ds *types.DataSource) context.Context {
+	if ds == nil || ds.Type != types.ConnectorTypeLocalFolder {
+		return ctx
+	}
+	return context.WithValue(ctx, localFolderClaimStateKey{}, &localFolderClaimState{})
+}
+
+// localFolderNeedsClaim 只在首轮真正查询一次：
+//   - 游标里已有文件基线 → 说明是存量同步，需要认领/墓碑判断；
+//   - 知识库中已有本数据源或任一本目录文档（含解绑遗留）→ 需要；
+//   - 全新知识库且无游标 → 三类查询都可以整轮跳过。
+func (s *DataSourceService) localFolderNeedsClaim(ctx context.Context, ds *types.DataSource) bool {
+	state, _ := ctx.Value(localFolderClaimStateKey{}).(*localFolderClaimState)
+	if state == nil {
+		return true
+	}
+	state.once.Do(func() {
+		if ds == nil {
+			return
+		}
+		if cursor, err := ds.ParseSyncCursor(); err == nil && cursor != nil {
+			state.needed = true
+			return
+		}
+		if s.knowledgeService == nil {
+			state.needed = true
+			return
+		}
+		docs, err := s.knowledgeService.ListKnowledgeByKnowledgeBaseID(ctx, ds.KnowledgeBaseID)
+		if err != nil {
+			// 判断失败按“需要”处理，宁可多查也不能漏认领导致重复登记。
+			state.needed = true
+			return
+		}
+		for _, doc := range docs {
+			if doc == nil || len(doc.Metadata) == 0 {
+				continue
+			}
+			meta := map[string]interface{}{}
+			if json.Unmarshal(doc.Metadata, &meta) != nil {
+				continue
+			}
+			channel, _ := meta["channel"].(string)
+			if channel == types.ChannelLocalFolder {
+				state.needed = true
+				return
+			}
+		}
+	})
+	return state.needed
+}
 
 // localFolderRetentionDays 归一化源文件删除后的处理：
 // 允许的档位是 -1(立即清理)、0(永久)、7、30、90；其它值按最接近的档位夹紧，
@@ -128,6 +192,157 @@ func missingSinceOf(meta map[string]interface{}) (time.Time, bool) {
 		return time.UnixMilli(ms).UTC(), true
 	}
 	return time.Time{}, false
+}
+
+// GetLocalFolderStatus 统计并可选返回该数据源下失效/已排除文档。
+// limit<=0 时只返回计数；limit>0 时按“失效在前、已排除在后”返回前 limit 条。
+func (s *DataSourceService) GetLocalFolderStatus(
+	ctx context.Context, dsID string, limit int,
+) (*types.LocalFolderStatus, error) {
+	ds, err := s.GetDataSource(ctx, dsID)
+	if err != nil {
+		return nil, err
+	}
+	if ds.Type != types.ConnectorTypeLocalFolder {
+		return nil, fmt.Errorf("data source %s is not a local folder source", dsID)
+	}
+	ctx = context.WithValue(ctx, types.TenantIDContextKey, ds.TenantID)
+	docs, err := s.knowledgeService.ListKnowledgeByKnowledgeBaseID(ctx, ds.KnowledgeBaseID)
+	if err != nil {
+		return nil, fmt.Errorf("list knowledge for local folder status: %w", err)
+	}
+	days := localFolderRetentionDays(ds)
+	cutoff := time.Now().UTC()
+	if days > 0 {
+		cutoff = cutoff.Add(-time.Duration(days) * 24 * time.Hour)
+	}
+	status := &types.LocalFolderStatus{RetentionDays: days}
+	var nextExpiry time.Time
+	missingDocs := make([]types.LocalFolderDocument, 0)
+	excludedDocs := make([]types.LocalFolderDocument, 0)
+	for _, doc := range docs {
+		if doc == nil || len(doc.Metadata) == 0 {
+			continue
+		}
+		meta := map[string]interface{}{}
+		if err := json.Unmarshal(doc.Metadata, &meta); err != nil {
+			continue
+		}
+		if fmt.Sprintf("%v", meta["datasource_id"]) != ds.ID {
+			continue
+		}
+		row := types.LocalFolderDocument{
+			ID: doc.ID, Title: doc.Title,
+		}
+		if v, ok := meta["external_id"].(string); ok {
+			row.ExternalID = v
+		}
+		if p, ok := meta["local_path"].(string); ok {
+			row.LocalPath = p
+		}
+		if meta[types.MetaKeyLocalFolderSourceMissing] != nil {
+			status.Missing++
+			row.State = "missing"
+			if since, ok := missingSinceOf(meta); ok {
+				row.MissingSince = since.Format(time.RFC3339)
+				row.Expired = days != 0 && since.Before(cutoff)
+				if !row.Expired && days > 0 {
+					expiresAt := since.Add(time.Duration(days) * 24 * time.Hour)
+					if nextExpiry.IsZero() || expiresAt.Before(nextExpiry) {
+						nextExpiry = expiresAt
+					}
+				}
+			}
+			if row.Expired {
+				status.Expired++
+			}
+			missingDocs = append(missingDocs, row)
+			continue
+		}
+		if meta[types.MetaKeyLocalFolderExcluded] != nil {
+			status.Excluded++
+			row.State = "excluded"
+			if r, ok := meta["local_folder_excluded_reason"].(string); ok {
+				row.ExcludedReason = r
+			}
+			excludedDocs = append(excludedDocs, row)
+		}
+	}
+	status.Total = status.Missing + status.Excluded
+	if !nextExpiry.IsZero() {
+		status.NextExpiryAt = nextExpiry.UTC().Format(time.RFC3339)
+	}
+	if limit > 0 {
+		for _, row := range missingDocs {
+			if len(status.Items) >= limit {
+				break
+			}
+			status.Items = append(status.Items, row)
+		}
+		for _, row := range excludedDocs {
+			if len(status.Items) >= limit {
+				break
+			}
+			status.Items = append(status.Items, row)
+		}
+	}
+	return status, nil
+}
+
+// PreviewLocalFolderFilterImpact 用“候选 settings”对已登记文档做只读分类：
+// 只返回文件仍在磁盘、但会被新规则挡住的条目，不写游标、不动索引。
+func (s *DataSourceService) PreviewLocalFolderFilterImpact(
+	ctx context.Context, dsID string, settings map[string]interface{},
+) (*types.LocalFolderImpact, error) {
+	ds, err := s.GetDataSource(ctx, dsID)
+	if err != nil {
+		return nil, err
+	}
+	if ds.Type != types.ConnectorTypeLocalFolder {
+		return nil, fmt.Errorf("data source %s is not a local folder source", dsID)
+	}
+	ctx = context.WithValue(ctx, types.TenantIDContextKey, ds.TenantID)
+	base := map[string]interface{}{}
+	if cfg, err := ds.ParseConfig(); err == nil && cfg != nil {
+		for k, v := range cfg.Settings {
+			base[k] = v
+		}
+	}
+	for k, v := range settings {
+		base[k] = v
+	}
+	docs, err := s.knowledgeService.ListKnowledgeByKnowledgeBaseID(ctx, ds.KnowledgeBaseID)
+	if err != nil {
+		return nil, fmt.Errorf("list knowledge for filter impact: %w", err)
+	}
+	paths := make([]string, 0, len(docs))
+	for _, doc := range docs {
+		if doc == nil || len(doc.Metadata) == 0 {
+			continue
+		}
+		meta := map[string]interface{}{}
+		if err := json.Unmarshal(doc.Metadata, &meta); err != nil {
+			continue
+		}
+		if fmt.Sprintf("%v", meta["datasource_id"]) != ds.ID {
+			continue
+		}
+		if p, ok := meta["external_id"].(string); ok && p != "" {
+			paths = append(paths, p)
+		}
+	}
+	impacted, err := localfolder.ExcludedPaths(base, paths)
+	if err != nil {
+		return nil, err
+	}
+	out := &types.LocalFolderImpact{Excluded: len(impacted)}
+	for i, item := range impacted {
+		if i >= 20 {
+			break
+		}
+		out.Items = append(out.Items, types.LocalFolderImpactItem{Path: item.Path, Reason: item.Reason})
+	}
+	return out, nil
 }
 
 // PurgeMissingLocalFolderDocuments 供接口层调用：按数据源 ID 立即清理到期失效文档。
@@ -224,8 +439,10 @@ func (s *DataSourceService) purgeExpiredMissingLocalFolderKnowledge(
 		since, ok := missingSinceOf(meta)
 		if !ok {
 			// 历史行没有失效起点：以本次清理时间视为起点，给它一个完整保留期，
-			// 避免升级后第一天就把老文档批量删掉。
-			_ = s.markMissingSince(ctx, doc, time.Now().UTC())
+			// 避免升级后第一天就把老文档批量删掉。干跑必须纯只读，不能借预览写库。
+			if !dryRun {
+				_ = s.markMissingSince(ctx, doc, time.Now().UTC())
+			}
 			continue
 		}
 		if since.Before(cutoff) {

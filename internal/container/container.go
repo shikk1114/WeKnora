@@ -21,7 +21,10 @@ import (
 	modelruntime "github.com/Tencent/WeKnora/internal/models/runtime"
 
 	sqlite_vec "github.com/asg017/sqlite-vec-go-bindings/cgo"
-	_ "github.com/duckdb/duckdb-go/v2"
+	// duckdb 驱动注册已拆到 duckdb_driver_on.go / duckdb_driver_off.go：
+	// 默认构建（不带 noduckdb 标签）保持原有行为，带 noduckdb 标签的构建不链接
+	// duckdb 静态库，用于内存受限的 Windows 机器出验证包（运行时需同时设置
+	// WEKNORA_DISABLE_DUCKDB=1，数据分析走 sqlite 占位库）。
 	esv7 "github.com/elastic/go-elasticsearch/v7"
 	"github.com/elastic/go-elasticsearch/v8"
 	_ "github.com/go-sql-driver/mysql" // 给 Doris (database/sql) 注册 MySQL 协议驱动

@@ -52,6 +52,21 @@ type DataSourceService interface {
 	// This is used by the frontend "Test Connection" button before creating a data source.
 	ValidateCredentials(ctx context.Context, connectorType string, credentials map[string]interface{}) error
 
+	// ValidateLocalFolderSettings tests candidate settings without reading or
+	// mutating a saved row. Editing a local-folder source must validate the new
+	// root before /migrate-root, otherwise a renamed directory is checked
+	// against the old (now missing) path and the migration can never be saved.
+	ValidateLocalFolderSettings(ctx context.Context, settings map[string]interface{}) error
+
+	// ListLocalFolderResourcesPreview lists the selectable folders under a
+	// candidate root taken from the editor form, without reading the saved row.
+	// Step 2 of the local-folder editor must list through the path the user just
+	// typed: after the directory is renamed, listing through the stored root
+	// fails, the picker stays empty, and the user can never reach /migrate-root.
+	ListLocalFolderResourcesPreview(
+		ctx context.Context, settings map[string]interface{}, parentID string,
+	) ([]types.Resource, error)
+
 	// ListAvailableResources lists resources available for sync in the external system.
 	// parentID enables lazy loading: "" lists the top level, a resource ExternalID lists its children.
 	ListAvailableResources(ctx context.Context, dsID string, parentID string) ([]types.Resource, error)
@@ -65,12 +80,29 @@ type DataSourceService interface {
 	// ManualSync triggers an immediate sync for a data source
 	ManualSync(ctx context.Context, dsID string) (*types.SyncLog, error)
 
+	// ForceRebuild 强制重建：忽略游标指纹，把数据源范围内全部文件重新登记并重新解析。
+	// 低频维护动作，用于解析器/分片/向量模型变更后重建索引。
+	ForceRebuild(ctx context.Context, dsID string) (*types.SyncLog, error)
+
+	// RetryFailedDocuments 只重试本数据源下解析失败的文档，不触发全树扫描。
+	// 返回提交重新解析的文档数。
+	RetryFailedDocuments(ctx context.Context, dsID string) (int, error)
+
 	// PurgeMissingLocalFolderDocuments 立即清理已超过保留期的失效文档（本地目录数据源）。
 	// dryRun=true 只统计不删除。返回受影响文档数。
 	PurgeMissingLocalFolderDocuments(ctx context.Context, dsID string, dryRun bool) (int, error)
 
 	// CountMissingLocalFolderDocuments 统计本地目录数据源当前所有失效文档（不分是否到期）。
 	CountMissingLocalFolderDocuments(ctx context.Context, dsID string) (int, error)
+
+	// GetLocalFolderStatus 返回本地目录失效/已排除文档计数，limit>0 时附明细。
+	GetLocalFolderStatus(ctx context.Context, dsID string, limit int) (*types.LocalFolderStatus, error)
+
+	// PreviewLocalFolderFilterImpact 用候选 settings 做保存前只读影响面预览。
+	PreviewLocalFolderFilterImpact(ctx context.Context, dsID string, settings map[string]interface{}) (*types.LocalFolderImpact, error)
+
+	// MigrateLocalFolderRoot 把数据源指向新根目录，按相对路径承接旧文档。
+	MigrateLocalFolderRoot(ctx context.Context, dsID string, settings map[string]interface{}) (adopted, missing int, err error)
 
 	// PauseDataSource pauses a data source's scheduled syncs
 	PauseDataSource(ctx context.Context, id string) error

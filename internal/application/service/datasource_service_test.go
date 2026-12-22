@@ -88,6 +88,12 @@ func (r *dingTalkDraftTestRepo) FindByID(context.Context, string) (*types.DataSo
 	return r.draft, nil
 }
 
+// CreateDataSource now checks whether the target KB already has a local-folder
+// source; this fixture has no other sources.
+func (*dingTalkDraftTestRepo) FindByKnowledgeBase(context.Context, string) ([]*types.DataSource, error) {
+	return nil, nil
+}
+
 func TestProcessSyncCancelsWhenKnowledgeBaseDeleted(t *testing.T) {
 	ds := &types.DataSource{
 		ID:              "ds-1",

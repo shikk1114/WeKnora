@@ -129,7 +129,9 @@ func (s *Scheduler) StopWithin(timeout time.Duration) {
 func (s *Scheduler) AddOrUpdate(ds *types.DataSource) error {
 	// Reject an invalid replacement before removing the working entry. Inactive
 	// sources must still be removable even if their stored schedule is invalid.
-	if ds.Status == types.DataSourceStatusActive {
+	// Error-state sources stay scheduled: C01 retries them with backoff instead
+	// of letting one transient failure disable automatic sync forever.
+	if ds.Status == types.DataSourceStatusActive || ds.Status == types.DataSourceStatusError {
 		if err := ValidateSyncSchedule(ds.SyncSchedule); err != nil {
 			return err
 		}
@@ -142,7 +144,8 @@ func (s *Scheduler) AddOrUpdate(ds *types.DataSource) error {
 		delete(s.entries, ds.ID)
 	}
 
-	if ds.Status != types.DataSourceStatusActive || ds.SyncSchedule == "" {
+	if (ds.Status != types.DataSourceStatusActive && ds.Status != types.DataSourceStatusError) ||
+		ds.SyncSchedule == "" {
 		return nil
 	}
 
@@ -193,8 +196,19 @@ func (s *Scheduler) triggerSync(dataSourceID string, tenantID uint64) {
 	ctx := context.Background()
 
 	ds, err := s.dsRepo.FindByID(ctx, dataSourceID)
-	if err != nil || ds == nil || ds.Status != types.DataSourceStatusActive {
-		logger.Infof(ctx, "[Scheduler] skipping sync for ds=%s (not active or not found)", dataSourceID)
+	if err != nil || ds == nil ||
+		(ds.Status != types.DataSourceStatusActive && ds.Status != types.DataSourceStatusError) {
+		logger.Infof(ctx, "[Scheduler] skipping sync for ds=%s (not active/error or not found)", dataSourceID)
+		return
+	}
+
+	// C01: an error-state source stays scheduled, but retries back off so a
+	// broken directory is not hit every cron tick. The retry deadline is
+	// persisted on the data source, so it survives a process restart.
+	if ds.Status == types.DataSourceStatusError && ds.ErrorRetryAt != nil &&
+		time.Now().UTC().Before(ds.ErrorRetryAt.UTC()) {
+		logger.Infof(ctx, "[Scheduler] skipping retry for ds=%s until %s",
+			dataSourceID, ds.ErrorRetryAt.UTC().Format(time.RFC3339))
 		return
 	}
 
@@ -231,8 +245,11 @@ func (s *Scheduler) triggerSync(dataSourceID string, tenantID uint64) {
 
 	_, err = s.taskEnqueuer.Enqueue(task,
 		asynq.Queue(types.QueueSync),
-		asynq.MaxRetry(5),
-		asynq.Timeout(2*time.Hour),
+		// Retry timing is owned by error_retry_at. An asynq retry would call
+		// ProcessSync again immediately and increment error_retry_count several
+		// times for one outage, skipping the 15m/1h tiers.
+		asynq.MaxRetry(0),
+		asynq.Timeout(SyncTimeout(ds)),
 		asynq.TaskID(taskID),
 	)
 	if err != nil {

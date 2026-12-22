@@ -251,6 +251,9 @@ func (s *DataSourceService) rebindLocalFolderRow(
 	}
 	wasMissing := merged[types.MetaKeyLocalFolderSourceMissing] != nil
 	delete(merged, types.MetaKeyLocalFolderSourceMissing)
+	wasMissing = wasMissing || merged[types.MetaKeyLocalFolderExcluded] != nil
+	delete(merged, types.MetaKeyLocalFolderExcluded)
+	delete(merged, "local_folder_excluded_reason")
 	wasMissing = wasMissing || merged[types.MetaKeyLocalFolderUnbound] != nil
 	delete(merged, types.MetaKeyLocalFolderUnbound)
 	merged[types.MetaKeyLocalFolderRoot] = root
