@@ -178,6 +178,22 @@ const computeStatus = (item: KnowledgeItem): StatusInfo => {
         hint: t('knowledgeBase.folderUnboundHint'),
       }
     }
+    // 文件仍在磁盘，但被当前排除规则命中。与"源文件已删除"互斥：
+    // 索引保留、停用召回，不进入保留期清理；规则放开后自动恢复。
+    const excluded = item.metadata.local_folder_excluded
+    if (excluded === true || excluded === 'true') {
+      // 排除原因影响提示语：规则命中可以靠改规则恢复；隐藏属性则要先去属性里
+      // 取消隐藏。两者状态标签相同，只有旁注能区分，避免用户改规则却看不到变化。
+      const excludedReason = item.metadata.local_folder_excluded_reason
+      return {
+        label: t('knowledgeBase.statusExcluded'),
+        theme: 'warning',
+        icon: 'filter',
+        hint: excludedReason === 'excluded_hidden'
+          ? t('knowledgeBase.excludedHiddenHint')
+          : t('knowledgeBase.excludedHint'),
+      }
+    }
   }
   if (item.parse_status === 'pending' || item.parse_status === 'processing') {
     return { label: t('knowledgeBase.statusProcessing'), theme: 'primary', icon: 'loading', spin: true };
@@ -417,16 +433,26 @@ const handleAction = (action: 'download' | 'edit' | 'reparse' | 'cancel-parse' |
 
         <div class="cell cell-status" role="cell">
           <template v-if="statusByRow.get(item.id) as StatusInfo | undefined">
-            <t-tag v-if="statusByRow.get(item.id)!.label !== '--'" size="small" :theme="statusByRow.get(item.id)!.theme"
-              variant="light" class="row-status-tag" :class="`status-${statusByRow.get(item.id)!.theme}`"
-              :title="statusByRow.get(item.id)!.hint">
-              <template v-if="statusByRow.get(item.id)!.icon" #icon>
-                <t-icon :name="statusByRow.get(item.id)!.icon!"
-                  :class="{ 'icon-spin': statusByRow.get(item.id)!.spin }" />
-              </template>
-              {{ statusByRow.get(item.id)!.label }}
-            </t-tag>
-            <span v-else class="row-muted">--</span>
+            <!-- 用受控 tooltip 而不是原生 title：原生气泡弹出后不会随数据变化刷新，
+                 文档从「已排除」恢复成「已完成」时旧提示会继续挂在那里。
+                 disabled 让没有 hint 的状态退回裸标签。 -->
+            <t-tooltip
+              :content="statusByRow.get(item.id)!.hint || ''"
+              :disabled="!statusByRow.get(item.id)!.hint"
+              placement="top"
+              :show-arrow="true"
+            >
+              <t-tag v-if="statusByRow.get(item.id)!.label !== '--'" size="small" :theme="statusByRow.get(item.id)!.theme"
+                variant="light" class="row-status-tag" :class="`status-${statusByRow.get(item.id)!.theme}`"
+                :title="false">
+                <template v-if="statusByRow.get(item.id)!.icon" #icon>
+                  <t-icon :name="statusByRow.get(item.id)!.icon!"
+                    :class="{ 'icon-spin': statusByRow.get(item.id)!.spin }" />
+                </template>
+                {{ statusByRow.get(item.id)!.label }}
+              </t-tag>
+              <span v-else class="row-muted">--</span>
+            </t-tooltip>
           </template>
         </div>
 

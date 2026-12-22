@@ -17,6 +17,7 @@ export interface DataSource {
   last_sync_at: string | null
   last_sync_result: any
   error_message: string
+  error_retry_at?: string | null
   // Single-field "credentials" map from the main response — DataSource
   // credentials are a per-connector atomic set.
   credentials?: { credentials: { configured: boolean } }
@@ -45,6 +46,12 @@ export interface SyncDeletedItem {
   title?: string
 }
 
+export interface SyncSkipReason {
+  key: string
+  count: number
+  samples?: string[]
+}
+
 export interface SyncResultDetail {
   total?: number
   created?: number
@@ -52,6 +59,8 @@ export interface SyncResultDetail {
   deleted?: number
   skipped?: number
   failed?: number
+  /** Scan-level skip reasons (unsupported, too large, excluded, etc.). */
+  skip_reasons?: SyncSkipReason[]
   /** Per-item failure samples (capped); localised in the sync-log drawer. */
   errors?: SyncItemError[]
   /** Per-item source-deletion samples (capped); shown in the sync-log drawer. */
@@ -131,6 +140,25 @@ export function validateCredentials(type: string, credentials: Record<string, an
   return post('/api/v1/datasource/validate-credentials', { type, credentials })
 }
 
+// Validate candidate local-folder settings without reading the saved row. The
+// editor uses this in edit mode so a renamed/moved root is checked against the
+// path in the form before /migrate-root, not against the old stored path.
+export function validateLocalFolderSettings(settings: Record<string, any>) {
+  return post('/api/v1/datasource/validate-local-folder', { settings })
+}
+
+// previewLocalFolderResources lists the selectable folders under a candidate
+// local-folder root taken from the editor form. Used instead of listResources
+// while editing: the saved row still points at the old root, so after a rename
+// it answers "Could not list resources" and Step 2 never lets the user pick the
+// new path that /migrate-root needs.
+export function previewLocalFolderResources(settings: Record<string, any>, parentId?: string) {
+  return post('/api/v1/datasource/local-folder-resources', {
+    settings,
+    parent_id: parentId || '',
+  }, { timeout: 120000 })
+}
+
 // listResources lists selectable resources for a data source. Pass parentId to
 // lazily load the direct children of a resource (e.g. expanding a Feishu wiki
 // space/node), which avoids traversing the whole tree up front.
@@ -150,6 +178,12 @@ export function triggerSync(id: string) {
   return post(`/api/v1/datasource/${id}/sync`, {})
 }
 
+// [local-folder] 二开：强制重建索引。scope='all' 丢掉游标把全部文件重新解析，
+// scope='failed' 只补跑解析失败的文档（不触发全树扫描）。
+export function rebuildDataSource(id: string, scope: 'all' | 'failed' = 'all') {
+  return post(`/api/v1/datasource/${id}/rebuild`, { scope }, { timeout: 120000 })
+}
+
 // [local-folder] 二开：立即清理超过保留期的失效文档；dryRun 只统计数量。
 export function purgeMissingDocuments(id: string, dryRun = false) {
   return post(`/api/v1/datasource/${id}/purge-missing`, { dry_run: dryRun })
@@ -158,6 +192,21 @@ export function purgeMissingDocuments(id: string, dryRun = false) {
 // 统计该本地目录源当前所有失效文档（不分是否到期），用于切换"立即清理"档位前的提示。
 export function getMissingDocumentsCount(id: string) {
   return get(`/api/v1/datasource/${id}/missing-count`)
+}
+
+// 失效/已排除文档汇总；limit>0 时带明细，用于卡片和清理确认框。
+export function getLocalFolderStatus(id: string, limit = 0) {
+  return get(`/api/v1/datasource/${id}/local-folder-status`, { params: { limit } })
+}
+
+// 保存前预览：候选过滤规则会排除多少篇已登记文档。
+export function previewLocalFolderFilterImpact(id: string, settings: any) {
+  return post(`/api/v1/datasource/${id}/filter-impact`, { settings })
+}
+
+// 根目录迁移：新根下按相对路径承接旧文档。
+export function migrateLocalFolderRoot(id: string, settings: any) {
+  return post(`/api/v1/datasource/${id}/migrate-root`, { settings })
 }
 
 export function pauseDataSource(id: string) {

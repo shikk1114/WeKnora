@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { ref, watch, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { getSyncLogs, type SyncLog, type SyncItemError, type SyncDeletedItem } from '@/api/datasource'
+import { getSyncLogs, type SyncLog, type SyncItemError, type SyncDeletedItem, type SyncSkipReason } from '@/api/datasource'
 import AssistantActionButton from '@/components/assistant/AssistantActionButton.vue'
 
 const props = defineProps<{
   dataSourceId: string
   dataSourceName?: string
+  dataSourceType?: string
 }>()
 const visible = defineModel<boolean>('visible', { default: false })
 const { t } = useI18n()
@@ -167,6 +168,16 @@ function deletedItemsCount(log: SyncLog): number {
   return Math.max(log.items_deleted || 0, (log.result?.deleted_items || []).length)
 }
 
+function skipReasons(log: SyncLog): SyncSkipReason[] {
+  return log.result?.skip_reasons || []
+}
+
+function skipReasonLabel(reason: SyncSkipReason): string {
+  const key = `datasource.logDetail.skipReason.${reason.key}`
+  const localised = t(key)
+  return localised === key ? reason.key : localised
+}
+
 function formatDeletedItem(item: SyncDeletedItem): string {
   const title = (item.title || '').trim()
   const id = (item.external_id || item.source_resource_id || '').trim()
@@ -288,6 +299,11 @@ const groupedLogs = computed(() => {
                 <span class="tl-time">{{ formatHourMin(log.started_at) }}</span>
                 <span v-if="log.finished_at" class="tl-duration">{{ duration(log) }}</span>
               </div>
+              <span v-if="log.status === 'running'" class="tl-stage">
+                {{ dataSourceType === 'local_folder'
+                  ? t('datasource.logDetail.localScanning', { count: log.items_total || 0 })
+                  : t('datasource.logDetail.genericProgress', { count: log.items_total || 0 }) }}
+              </span>
 
               <!-- Pills -->
               <div v-if="hasPills(log)" class="tl-pills">
@@ -312,6 +328,23 @@ const groupedLogs = computed(() => {
                   <span class="detail-label">{{ t('datasource.logMetric.total') }}</span>
                   <span>{{ log.items_total }}</span>
                 </div>
+
+                <!-- Scan-level skips: files that never entered the pipeline.
+                     Informational only, not a failure. -->
+                <div v-if="skipReasons(log).length" class="tl-skip">
+                  <div class="tl-skip-title">{{ t('datasource.logDetail.skipReasonTitle') }}</div>
+                  <div v-for="reason in skipReasons(log)" :key="reason.key" class="tl-skip-item">
+                    <span class="tl-skip-name">{{ skipReasonLabel(reason) }} ({{ reason.count }})</span>
+                    <span
+                      v-if="reason.samples?.length"
+                      class="tl-skip-samples"
+                      :title="reason.samples.join('\n')"
+                    >
+                      {{ reason.samples.join(' · ') }}
+                    </span>
+                  </div>
+                </div>
+
                 <!-- Localised failure summary; raw error_message only for a
                      pure infra failure with no per-document detail. -->
                 <div v-if="log.items_failed > 0" class="tl-error">
@@ -571,6 +604,13 @@ const groupedLogs = computed(() => {
   border-radius: var(--app-radius-xs);
 }
 
+.tl-stage {
+  display: block;
+  margin-top: 2px;
+  font-size: var(--app-text-xs);
+  color: var(--td-text-color-secondary);
+}
+
 /* --- Pills --- */
 .tl-pills {
   display: flex;
@@ -670,6 +710,44 @@ const groupedLogs = computed(() => {
   font-size: var(--app-text-xs);
   color: var(--td-text-color-placeholder);
   padding: 2px 8px;
+}
+
+/* --- Scan-level skip reasons (informational) --- */
+.tl-skip {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tl-skip-title {
+  font-size: var(--app-text-xs);
+  font-weight: 600;
+  color: var(--td-text-color-secondary);
+  margin-bottom: 2px;
+}
+
+.tl-skip-item {
+  font-size: var(--app-text-xs);
+  line-height: 1.5;
+  color: var(--td-text-color-secondary);
+  padding: 2px 8px;
+  border-left: 2px solid var(--td-brand-color-3);
+  background: var(--td-bg-color-container);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.tl-skip-name {
+  font-weight: 500;
+}
+
+.tl-skip-samples {
+  color: var(--td-text-color-placeholder);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* --- Drawer header --- */

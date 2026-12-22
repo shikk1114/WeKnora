@@ -15,7 +15,9 @@ export const SHARED_SCHEDULE_PRESETS = [
   { key: 'schedule24h', value: '0 0 2 * * *' },
 ] as const
 
-export const LOCAL_FOLDER_DEFAULT_SCHEDULE = '0 */5 * * * *'
+// C12：本地目录是引用式登记，默认 30 分钟足够；5/10 分钟仍保留为手动选项，
+// 避免新用户默认就把磁盘扫描压成分钟级。
+export const LOCAL_FOLDER_DEFAULT_SCHEDULE = '0 */30 * * * *'
 export const DEFAULT_SCHEDULE = '0 0 */6 * * *'
 
 export function schedulePresetsFor(type: string): readonly { key: string; value: string }[] {

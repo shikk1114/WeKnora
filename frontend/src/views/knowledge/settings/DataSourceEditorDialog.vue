@@ -9,12 +9,15 @@ import {
   triggerSync,
   validateConnection,
   validateCredentials,
-  listResources,
-  resolveResourceAncestors,
+  validateLocalFolderSettings,
+  previewLocalFolderResources,
+  listResources,  resolveResourceAncestors,
   deleteDataSource,
   putDataSourceCredentials,
   deleteDataSourceCredentials,
   getMissingDocumentsCount,
+  previewLocalFolderFilterImpact,
+  migrateLocalFolderRoot,
   type DataSource,
   type Resource,
 } from '@/api/datasource'
@@ -571,7 +574,9 @@ function toggleExpand(id: string) {
 // no-op when the connector already delivered the whole tree in one call (e.g.
 // Notion) or when this node's children have already been fetched.
 async function ensureChildrenLoaded(id: string): Promise<boolean> {
-  if (!tempDsId.value) return false
+  // An edited local folder lists through the form's settings and needs no draft
+  // row, so the temp-id guard only applies to the connectors that use one.
+  if (!tempDsId.value && !listsLocalFolderCandidates.value) return false
   if (loadedChildrenIds.value.has(id)) return true
   if (loadingChildrenIds.value.has(id)) return false
   if (treeFullyLoaded.value) {
@@ -581,8 +586,7 @@ async function ensureChildrenLoaded(id: string): Promise<boolean> {
 
   loadingChildrenIds.value = new Set(loadingChildrenIds.value).add(id)
   try {
-    const res = await listResources(tempDsId.value, id)
-    const children: Resource[] = res?.data || res || []
+    const children: Resource[] = await listPickerResources(id)
     if (children.length > 0) {
       const existing = new Set(resources.value.map(r => r.external_id))
       const merged = resources.value.slice()
@@ -1068,6 +1072,7 @@ function selectType(def: ConnectorDef) {
       allow_network_path: form.value.config.settings?.allow_network_path ?? false,
       // 失效文档保留期：新建默认 30 天；后端也会兜底补默认值。
       missing_retention_days: form.value.config.settings?.missing_retention_days ?? 30,
+      max_scan_entries: form.value.config.settings?.max_scan_entries ?? 200000,
     }
     // 只读引用模式下"同步删除"意味着源端删了就把库内条目也删掉，风险高于云端托管。
     // 官方默认是 true（沿用云端连接器的习惯），这里对本地目录默认关闭，用户可在本步手动打开。
@@ -1121,13 +1126,18 @@ async function testConnection() {
       } as any)
       await validateConnection(tempDsId.value)
     } else if (form.value.type === 'local_folder') {
-      // 本地目录没有账号密码可测：落一个暂停的草稿数据源，用它的连接校验
-      // 确认"目录存在、是文件夹、可读"。校验失败时草稿留在暂停态，不进入同步。
-      const dsId = await ensureTempDataSource()
-      if (!dsId) {
-        throw new Error(t('datasource.localFolder.pathLabel'))
+      // 本地目录没有账号密码可测。新建时落一个暂停草稿做真实连接校验；
+      // 编辑时必须校验表单里的新 root，而不是数据库里尚未迁移的旧 root，
+      // 否则目录改名后“下一步/测试连接”永远报旧路径不存在，migrate-root 也走不到。
+      if (isEdit.value) {
+        await validateLocalFolderSettings(form.value.config.settings || {})
+      } else {
+        const dsId = await ensureTempDataSource()
+        if (!dsId) {
+          throw new Error(t('datasource.localFolder.pathLabel'))
+        }
+        await validateConnection(dsId)
       }
-      await validateConnection(dsId)
     } else {
       const creds = { ...form.value.config.credentials }
       if (form.value.type === 'rss') {
@@ -1246,6 +1256,31 @@ async function ensureTempDataSource(persist = false): Promise<string> {
   return tempDsPromise
 }
 
+// Editing a local folder must list through the settings in the form: the saved
+// row still carries the pre-rename root, so listing through it answers
+// "Could not list resources", Step 2 stays empty, and the user can never reach
+// the save that runs /migrate-root.
+const listsLocalFolderCandidates = computed(
+  () => isEdit.value && form.value.type === 'local_folder',
+)
+
+// listPickerResources reads the top level of the picker through whichever
+// source is authoritative for this dialog: the candidate settings for an edited
+// local folder, or the draft/saved row for every other connector.
+async function listPickerResources(parentId?: string): Promise<Resource[]> {
+  if (listsLocalFolderCandidates.value) {
+    const res = await previewLocalFolderResources(
+      form.value.config.settings || {},
+      parentId,
+    )
+    return res?.data || res || []
+  }
+  const dsId = await ensureTempDataSource()
+  if (!dsId) return []
+  const res = await listResources(dsId, parentId)
+  return res?.data || res || []
+}
+
 async function loadResources() {
   loadingResources.value = true
   unavailableResourceIds.value = []
@@ -1254,11 +1289,12 @@ async function loadResources() {
     // No id means the form cannot be created yet (a blank connector type, or a
     // missing knowledge base): the tree simply does not load, and nothing is
     // reported — the request that would have produced that error is not sent.
-    const dsId = await ensureTempDataSource()
-    if (!dsId) return
+    if (!listsLocalFolderCandidates.value) {
+      const dsId = await ensureTempDataSource()
+      if (!dsId) return
+    }
 
-    const res = await listResources(dsId)
-    resources.value = res?.data || res || []
+    resources.value = await listPickerResources()
     // Any parent that already arrived with children (connectors returning the
     // full tree, e.g. Notion) needs no further lazy fetch.
     const parentsWithChildren = new Set<string>()
@@ -1482,13 +1518,9 @@ function validateStep1Fields(): boolean {
       MessagePlugin.warning(`${t('datasource.localFolder.pathLabel')} ${t('datasource.isRequired')}`)
       return false
     }
-    // 后端连接器用游标里的根目录识别“换了目录”，换根会让同步直接失败。
-    // 编辑态已把输入框置灰，这里再兜一层，避免其它路径（脚本/旧缓存）改到值。
-    const savedRoot = String(props.dataSource?.config?.settings?.root_path || '').trim()
-    if (isEdit.value && savedRoot && root !== savedRoot) {
-      MessagePlugin.warning(t('datasource.localFolder.rootChangeBlocked'))
-      return false
-    }
+    // C06：编辑态允许改根目录。最终保存会走 /migrate-root，按 external_id
+    // 到新根逐篇 stat：还在的承接旧文档、不重建索引；找不到的进入失效保留期。
+    // 这里不能再拦，否则整目录改名/搬家只能删库重建。
     return true
   }
 
@@ -1640,8 +1672,63 @@ async function handleSubmit() {
   await doSubmit()
 }
 
-async function doSubmit() {
+async function doSubmit(filterConfirmed = false) {
   form.value.config.resource_ids = selectedResourceIds.value
+  // C06：编辑时改了根目录 → 走“根目录迁移”，按相对路径承接旧文档，不重建索引。
+  const oldRoot = String((props.dataSource?.config as any)?.settings?.root_path || '').trim()
+  const newRoot = String(form.value.config.settings?.root_path || '').trim()
+  if (isEdit.value && form.value.type === 'local_folder' && props.dataSource?.id && oldRoot && newRoot && oldRoot !== newRoot) {
+    submitting.value = true
+    try {
+      const res: any = await migrateLocalFolderRoot(props.dataSource.id, form.value.config.settings || {})
+      const adopted = Number(res?.adopted || 0)
+      const missing = Number(res?.missing || 0)
+      MessagePlugin.success(t('datasource.localFolder.rootMigrated', { adopted, missing }))
+      try {
+        await triggerSync(props.dataSource.id)
+        watchDataSourceSync(props.kbId)
+      } catch (e: any) {
+        MessagePlugin.warning(e?.message || e?.error || t('datasource.syncFailed'))
+      }
+      emit('saved')
+    } catch (e: any) {
+      MessagePlugin.error(e?.message || e?.error || t('datasource.saveFailed'))
+    } finally {
+      submitting.value = false
+    }
+    return
+  }
+  // C20：保存前用候选规则做只读影响面预览，避免“改了排除规则→下一轮把仍在磁盘的文件误标失效”。
+  if (
+    !filterConfirmed
+    && form.value.type === 'local_folder'
+    && props.dataSource?.type === 'local_folder'
+    && props.dataSource?.id
+  ) {
+    try {
+      const res: any = await previewLocalFolderFilterImpact(props.dataSource.id, form.value.config.settings || {})
+      const impact = res?.data?.data || res?.data || {}
+      const count = Number(impact.excluded || 0)
+      if (count > 0) {
+        const files = (impact.items || []).map((item: any) => item.path).filter(Boolean).join('、')
+        const dialog = DialogPlugin.confirm({
+          header: t('datasource.localFolder.filterImpactTitle'),
+          body: t('datasource.localFolder.filterImpactBody', { count, files }),
+          confirmBtn: { content: t('common.confirm'), theme: 'primary' },
+          cancelBtn: t('common.cancel'),
+          onConfirm: () => {
+            dialog.destroy()
+            doSubmit(true)
+          },
+        })
+        submitting.value = false
+        return
+      }
+    } catch (e: any) {
+      // 预览是保护性检查：接口异常时不阻断保存，但把原因留在控制台，便于排障。
+      console.warn('[local-folder] filter impact preview failed', e)
+    }
+  }
   submitting.value = true
   try {
     let dataSourceId = tempDsId.value
@@ -2061,11 +2148,11 @@ const drawerConfirmText = computed(() => {
           <t-input
             v-model="form.config.settings.root_path"
             :placeholder="t('datasource.localFolder.pathPlaceholder')"
-            :disabled="isEdit"
           />
           <p class="form-desc">
-            {{ t(isEdit ? 'datasource.localFolder.rootImmutableHint' : 'datasource.localFolder.pathHint') }}
+            {{ t(isEdit ? 'datasource.localFolder.rootMigrateHint' : 'datasource.localFolder.pathHint') }}
           </p>
+          <p class="form-desc">{{ t('datasource.localFolder.longPathHint') }}</p>
         </div>
 
         <div class="form-item">
@@ -2542,6 +2629,16 @@ const drawerConfirmText = computed(() => {
           :placeholder="t('datasource.localFolder.maxSizePlaceholder')"
         />
         <p class="form-desc">{{ t('datasource.localFolder.maxSizeHint') }}</p>
+      </div>
+
+      <div class="form-item">
+        <label class="form-label">{{ t('datasource.localFolder.maxScanEntriesLabel') }}</label>
+        <t-input
+          v-model="form.config.settings.max_scan_entries"
+          type="number"
+          :placeholder="'200000'"
+        />
+        <p class="form-desc">{{ t('datasource.localFolder.maxScanEntriesHint') }}</p>
       </div>
 
       <div class="form-item">

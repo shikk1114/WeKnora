@@ -94,6 +94,11 @@ export default defineConfig({
     __FRONTEND_VERSION__: JSON.stringify(FRONTEND_VERSION),
     __FRONTEND_COMMIT__: JSON.stringify(FRONTEND_COMMIT),
   },
+  css: {
+    // Windows 上 less 预热 worker 会卡在 Atomics 锁并报 "less timed-out"。
+    // 0 表示不走 worker，直接在主线程编译；构建稍慢，但结果稳定。
+    preprocessorMaxWorkers: 0,
+  },
   build: {
     modulePreload: {
       resolveDependencies(_filename, deps, { hostId }) {

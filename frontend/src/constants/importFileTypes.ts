@@ -21,7 +21,7 @@ export const IMPORT_FILE_TYPE_GROUPS: ImportFileTypeGroup[] = [
   },
   {
     key: 'sheet',
-    extensions: ['.xls', '.xlsx', '.xlsm', '.ods', '.csv'],
+    extensions: ['.xls', '.xlsx', '.xlsm', '.xlsb', '.ods', '.csv'],
   },
   {
     key: 'image',

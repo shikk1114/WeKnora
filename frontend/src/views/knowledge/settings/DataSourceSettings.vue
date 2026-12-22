@@ -7,7 +7,9 @@ import {
   listDataSources,
   deleteDataSource,
   triggerSync,
+  rebuildDataSource,
   purgeMissingDocuments,
+  getLocalFolderStatus,
   pauseDataSource,
   resumeDataSource,
   type DataSource,
@@ -37,7 +39,9 @@ const editingDs = ref<DataSource | null>(null)
 const logsVisible = ref(false)
 const logsDsId = ref('')
 const logsDsName = ref('')
+const logsDsType = ref('')
 const pollTimer = ref<number | null>(null)
+const localStatus = ref<Record<string, any>>({})
 
 function stopPolling() {
   if (pollTimer.value !== null) {
@@ -63,6 +67,7 @@ async function loadList(silent = false) {
       if (updated) editingDs.value = updated
     }
     emit('count', dataSources.value.length)
+    void loadLocalStatuses()
 
     // 有同步在跑 → 交给独立的看护去等它结束，然后通知文档列表刷新。
     if (dataSources.value.some(ds => ds.latest_sync_log?.status === 'running')) {
@@ -82,6 +87,26 @@ async function loadList(silent = false) {
   }
 }
 
+async function loadLocalStatuses() {
+  const local = dataSources.value.filter(ds => ds.type === 'local_folder')
+  if (!local.length) return
+  const results = await Promise.all(
+    local.map(async (ds) => {
+      try {
+        const res: any = await getLocalFolderStatus(ds.id)
+        return [ds.id, res?.data?.data || res?.data || null] as const
+      } catch {
+        return [ds.id, null] as const
+      }
+    }),
+  )
+  const next: Record<string, any> = {}
+  for (const [id, status] of results) {
+    if (status) next[id] = status
+  }
+  localStatus.value = next
+}
+
 function openCreate() {
   editingDs.value = null
   editorVisible.value = true
@@ -95,6 +120,7 @@ function openEdit(ds: DataSource) {
 function openLogs(ds: DataSource) {
   logsDsId.value = ds.id
   logsDsName.value = ds.name
+  logsDsType.value = ds.type
   logsVisible.value = true
 }
 
@@ -122,8 +148,47 @@ async function handleSync(ds: DataSource) {
   }
 }
 
-function usesImmediatePurge(ds: DataSource) {
-  return ds.type === 'local_folder'
+// [local-folder] 二开：低频维护动作。全量重建要二次确认（不可撤销、会重解析全部文件），
+// 补跑失败文档代价小，也保留一次确认以免误触。
+function confirmRebuild(ds: DataSource, scope: 'all' | 'failed') {
+  const isAll = scope === 'all'
+  // 暂停只停定时轮询：这里再明确一次，避免用户以为"点了暂停却还在跑"是 bug。
+  const pausedNote = ds.status === 'paused' ? `\n\n${t('datasource.rebuildWhilePaused')}` : ''
+  const dialog = DialogPlugin.confirm({
+    header: isAll ? t('datasource.rebuildAllConfirmTitle') : t('datasource.rebuildFailedConfirmTitle'),
+    body: (isAll
+      ? t('datasource.rebuildAllConfirm', { name: ds.name })
+      : t('datasource.rebuildFailedConfirm')) + pausedNote,
+    confirmBtn: { content: isAll ? t('datasource.rebuildAll') : t('datasource.rebuildFailed'), theme: isAll ? 'danger' : 'primary' },
+    cancelBtn: { content: t('common.cancel') },
+    onConfirm: async () => {
+      dialog.destroy()
+      try {
+        const res: any = await rebuildDataSource(ds.id, scope)
+        if (isAll) {
+          MessagePlugin.success(t('datasource.rebuildAllTriggered'))
+          watchDataSourceSync(props.kbId)
+          await loadList(true)
+          schedulePolling()
+        } else {
+          const count = Number(res?.reparsed ?? res?.data?.reparsed ?? 0)
+          if (count > 0) {
+            MessagePlugin.success(t('datasource.rebuildFailedDone', { count }))
+            await loadList(true)
+            schedulePolling()
+          } else {
+            MessagePlugin.info(t('datasource.rebuildFailedNone'))
+          }
+        }
+      } catch (e: any) {
+        const msg = e?.message || e?.error || ''
+        MessagePlugin.error(/already running|运行中/i.test(msg) ? t('datasource.rebuildBusy') : msg || t('datasource.syncFailed'))
+      }
+    },
+  })
+}
+
+function usesImmediatePurge(ds: DataSource) {  return ds.type === 'local_folder'
     && Number((ds.config as any)?.settings?.missing_retention_days) === -1
 }
 
@@ -134,16 +199,44 @@ async function handlePurgeMissing(ds: DataSource) {
     const preview: any = await purgeMissingDocuments(ds.id, true)
     const count = Number(preview?.purged || 0)
     if (!count) {
-      MessagePlugin.info(t('datasource.localFolder.purgeMissingNone'))
+      // 干跑为 0 不一定是“没有失效文档”：更常见的是文档还在保留期内。
+      // 这里补一次状态查询，把“几篇未到期、保留几天、最早何时到期”讲清楚。
+      const rawStatus: any = await getLocalFolderStatus(ds.id, 1)
+      const detail: any = rawStatus?.data?.data || rawStatus?.data || {}
+      const missing = Number(detail.missing || 0)
+      const days = Number(detail.retention_days ?? 0)
+      if (missing > 0 && days > 0) {
+        const earliest = detail.next_expiry_at
+          ? new Date(detail.next_expiry_at).toLocaleString()
+          : ''
+        MessagePlugin.info(t('datasource.localFolder.purgeMissingNonePending', {
+          missing,
+          days,
+          time: earliest,
+        }))
+      } else {
+        MessagePlugin.info(t('datasource.localFolder.purgeMissingNone'))
+      }
       return
+    }
+    const status: any = await getLocalFolderStatus(ds.id, 20)
+    const detail = status?.data?.data || status?.data || {}
+    const files = (detail.items || [])
+      .filter((item: any) => item.expired)
+      .slice(0, 10)
+      .map((item: any) => item.title || item.external_id)
+      .filter(Boolean)
+    let body = t('datasource.localFolder.purgeMissingConfirm', {
+      name: ds.name,
+      count,
+      days: Number((ds.config as any)?.settings?.missing_retention_days ?? 30),
+    })
+    if (files.length) {
+      body += `\n\n${t('datasource.localFolder.purgeMissingList', { files: files.join('、') })}`
     }
     const dialog = DialogPlugin.confirm({
       header: t('datasource.localFolder.purgeMissing'),
-      body: t('datasource.localFolder.purgeMissingConfirm', {
-        name: ds.name,
-        count,
-        days: Number((ds.config as any)?.settings?.missing_retention_days ?? 30),
-      }),
+      body,
       confirmBtn: { content: t('datasource.localFolder.purgeMissing'), theme: 'danger' },
       onConfirm: async () => {
         dialog.destroy()
@@ -168,7 +261,7 @@ async function handlePurgeMissing(ds: DataSource) {
 async function handlePause(ds: DataSource) {
   try {
     await pauseDataSource(ds.id)
-    MessagePlugin.success(t('datasource.paused'))
+    MessagePlugin.success(t('datasource.pausedToast'))
     loadList()
   } catch (e: any) {
     MessagePlugin.error(e?.message || e?.error || t('datasource.pauseFailed'))
@@ -185,8 +278,13 @@ async function handleResume(ds: DataSource) {
   }
 }
 
-function statusLabel(status: string) {
-  return t(`datasource.status.${status}`)
+function statusLabel(ds: DataSource) {
+  // 暂停只停“后续定时同步”；已经在跑的一轮会继续收尾（有明确的数据一致性
+  // 原因，不能半路丢断点）。两个状态同时出现时把语义写清楚，避免看起来像 bug。
+  if (ds.status === 'paused' && isSyncRunning(ds)) {
+    return t('datasource.status.pausedSyncDraining')
+  }
+  return t(`datasource.status.${ds.status}`)
 }
 
 // Shared with DataSourceTypeIcon: the icon's alt text and this subtitle have to
@@ -242,6 +340,13 @@ function lastSyncStatusLabel(ds: DataSource) {
   const log = ds.latest_sync_log
   if (!log) return '--'
   return t(`datasource.logStatus.${log.status}`)
+}
+
+function retryHint(ds: DataSource) {
+  if (ds.status !== 'error' || !ds.error_retry_at) return ''
+  const at = new Date(ds.error_retry_at)
+  if (isNaN(at.getTime())) return ''
+  return t('datasource.autoRetryAt', { time: at.toLocaleString() })
 }
 
 function isSyncRunning(ds: DataSource) {
@@ -315,6 +420,19 @@ onBeforeUnmount(stopPolling)
                         <t-icon name="refresh" :class="{ 'ds-icon-spin': isSyncRunning(ds) }" />
                         {{ isSyncRunning(ds) ? t('datasource.logStatus.running') : t('datasource.syncNow') }}
                       </t-dropdown-item>
+                      <t-dropdown-item
+                        v-if="canManageDataSource && ds.type === 'local_folder'"
+                        :disabled="isSyncRunning(ds)"
+                        @click="confirmRebuild(ds, 'all')"
+                      >
+                        <t-icon name="refresh" /> {{ t('datasource.rebuildAll') }}
+                      </t-dropdown-item>
+                      <t-dropdown-item
+                        v-if="canManageDataSource && ds.type === 'local_folder'"
+                        @click="confirmRebuild(ds, 'failed')"
+                      >
+                        <t-icon name="rollback" /> {{ t('datasource.rebuildFailed') }}
+                      </t-dropdown-item>
                       <t-dropdown-item @click="openLogs(ds)">
                         <t-icon name="root-list" /> {{ t('datasource.logs') }}
                       </t-dropdown-item>
@@ -366,7 +484,7 @@ onBeforeUnmount(stopPolling)
               <span class="ds-card__sep">·</span>
               <span class="ds-card__status" :class="`ds-card__status--${ds.status}`">
                 <span class="ds-status-dot" aria-hidden="true" />
-                {{ statusLabel(ds.status) }}
+                {{ statusLabel(ds) }}
               </span>
             </p>
             <p class="ds-card__detail">
@@ -391,9 +509,21 @@ onBeforeUnmount(stopPolling)
                 >{{ pill.text }}</span>
               </template>
             </p>
+            <div v-if="localStatus[ds.id] && (localStatus[ds.id].missing || localStatus[ds.id].excluded)" class="ds-card__local-status">
+              <span v-if="localStatus[ds.id].missing" class="ds-card__local-status--missing">
+                {{ t('datasource.localFolder.statusMissing', { count: localStatus[ds.id].missing }) }}
+              </span>
+              <span v-if="localStatus[ds.id].excluded" class="ds-card__local-status--excluded">
+                {{ t('datasource.localFolder.statusExcluded', { count: localStatus[ds.id].excluded }) }}
+              </span>
+            </div>
             <div v-if="ds.error_message" class="ds-card__error">
               <t-icon name="error-circle-filled" size="14px" />
               <span>{{ ds.error_message }}</span>
+            </div>
+            <div v-if="retryHint(ds)" class="ds-card__retry">
+              <t-icon name="time" size="14px" />
+              <span>{{ retryHint(ds) }}</span>
             </div>
           </div>
         </component>
@@ -423,6 +553,7 @@ onBeforeUnmount(stopPolling)
       v-model:visible="logsVisible"
       :data-source-id="logsDsId"
       :data-source-name="logsDsName"
+      :data-source-type="logsDsType"
     />
   </div>
 </template>
@@ -669,6 +800,41 @@ onBeforeUnmount(stopPolling)
     font-size: var(--app-text-sm);
     line-height: 1.45;
     text-align: left;
+  }
+
+  &__retry {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-top: 6px;
+    font-size: var(--app-text-xs);
+    line-height: 1.4;
+    color: var(--td-warning-color);
+  }
+
+  &__local-status {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 6px;
+    font-size: var(--app-text-xs);
+
+    span {
+      padding: 1px 8px;
+      border-radius: 999px;
+      background: var(--td-bg-color-secondarycontainer);
+      color: var(--td-text-color-secondary);
+    }
+
+    &--missing {
+      background: var(--td-warning-color-1);
+      color: var(--td-warning-color);
+    }
+
+    &--excluded {
+      background: var(--td-bg-color-secondarycontainer);
+      color: var(--td-text-color-placeholder);
+    }
   }
 
   &__actions {
