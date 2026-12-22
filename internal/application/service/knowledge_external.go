@@ -143,7 +143,7 @@ func (s *knowledgeService) RegisterExternalFile(ctx context.Context, kbID string
 		Metadata:         metadataJSON,
 	}
 
-	eff, err := resolveFileImportProcessConfig(ctx, kb, fileType, nil, nil)
+	eff, err := resolveFileImportProcessConfig(ctx, kb, fileType, nil)
 	if err != nil {
 		return nil, err
 	}

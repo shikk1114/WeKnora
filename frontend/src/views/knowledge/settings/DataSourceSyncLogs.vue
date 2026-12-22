@@ -172,6 +172,11 @@ function skipReasons(log: SyncLog): SyncSkipReason[] {
   return log.result?.skip_reasons || []
 }
 
+// 扫描到但指纹未变、本轮没有重新解析的条目数（后端 SyncResult.Unchanged）。
+function unchangedItems(log: SyncLog): number {
+  return log.result?.unchanged || 0
+}
+
 function skipReasonLabel(reason: SyncSkipReason): string {
   const key = `datasource.logDetail.skipReason.${reason.key}`
   const localised = t(key)
@@ -327,6 +332,12 @@ const groupedLogs = computed(() => {
                 <div v-if="log.items_total > 0" class="detail-row">
                   <span class="detail-label">{{ t('datasource.logMetric.total') }}</span>
                   <span>{{ log.items_total }}</span>
+                </div>
+                <!-- Scanned but unchanged: files whose fingerprint matched the
+                     cursor, so they were not parsed again this round. -->
+                <div v-if="unchangedItems(log) > 0" class="detail-row">
+                  <span class="detail-label">{{ t('datasource.logDetail.unchangedItems') }}</span>
+                  <span>{{ unchangedItems(log) }}</span>
                 </div>
 
                 <!-- Scan-level skips: files that never entered the pipeline.

@@ -76,6 +76,16 @@ type Connector interface {
 	FetchIncremental(ctx context.Context, config *types.DataSourceConfig, cursor *types.SyncCursor) ([]types.FetchedItem, *types.SyncCursor, error)
 }
 
+// PagedResourceConnector exposes a single page for interactive browsing.
+// A non-empty next cursor indicates more pages, even when all items in this
+// page were filtered out. The cursor belongs to the same source and parent.
+type PagedResourceConnector interface {
+	Connector
+	ListResourcesPage(
+		ctx context.Context, config *types.DataSourceConfig, parentID, cursor string, pageSize int,
+	) ([]types.Resource, string, error)
+}
+
 // ValidateCredentials uses a discovery-only check when the connector offers one.
 // Other connectors use their regular configuration validation.
 func ValidateCredentials(ctx context.Context, connector Connector, config *types.DataSourceConfig) error {
@@ -395,13 +405,21 @@ var ConnectorMetadataRegistry = map[string]ConnectorMetadata{
 		AuthType:     "password",
 		Capabilities: []string{"incremental", "hierarchical", "deletion_sync"},
 	},
+	types.ConnectorTypeWecomDrive: {
+		Type:         types.ConnectorTypeWecomDrive,
+		Name:         "WeCom Drive (企业微信微盘)",
+		Description:  "Sync WeCom Drive files, online documents and spreadsheets using a WeCom bot",
+		Priority:     15,
+		AuthType:     "api_key",
+		Capabilities: []string{"incremental", "hierarchical"},
+	},
 	// [local-folder] 二开：第 20 个连接器。不需要账号授权，绑定的是本机目录；
 	// 文件不复制、不改名、不改结构，文档只保存指向原文件的只读引用。
 	types.ConnectorTypeLocalFolder: {
 		Type:        types.ConnectorTypeLocalFolder,
 		Name:        "本地文件夹 (Local Folder)",
 		Description: "Reference a folder on this machine in place — no copy, no rename, no restructuring",
-		Priority:    15,
+		Priority:    16,
 		AuthType:    "none",
 		Capabilities: []string{
 			"incremental", "hierarchical", "read_only", "no_auth",

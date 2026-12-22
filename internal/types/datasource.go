@@ -41,6 +41,7 @@ const (
 	ConnectorTypeGoogleDrive = "google_drive"
 	ConnectorTypeOneDrive    = "onedrive"
 	ConnectorTypeDingTalk    = "dingtalk"
+	ConnectorTypeWecomDrive  = "wecom_drive"
 	ConnectorTypeWebCrawler  = "web_crawler"
 	ConnectorTypeSlack       = "slack"
 	ConnectorTypeIMAP        = "imap"
@@ -519,6 +520,12 @@ type SyncResult struct {
 
 	// [local-folder] 二开：因过滤规则收窄而退出扫描范围、但仍保留索引的文档数。
 	Excluded int `json:"excluded,omitempty"`
+
+	// [local-folder] 二开：扫描到但指纹未变、因而没有重新解析的条目数。
+	// 单独成字段而不是并入 Total/Skipped：Total/Skipped 只统计本轮真正进入
+	// 处理管道的条目，日志抽屉用独立一行展示这部分，避免"扫了 244 个、一个没变"
+	// 的轮次显示成 total=0，让人分不清"没扫到"和"扫到了没变化"。
+	Unchanged int `json:"unchanged,omitempty"`
 
 	// 已排除文档样本（capped），用于同步日志与影响面核对。
 	ExcludedItems []SyncExcludedItem `json:"excluded_items,omitempty"`
