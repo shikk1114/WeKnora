@@ -78,3 +78,6 @@ cgo_shim/*.o
 /cmd/desktop/build/windows/info.json
 /cmd/desktop/build/windows/wails.exe.manifest
 /cmd/desktop/build/windows/installer/wails_tools.nsh
+
+# 本地二开验证目录：编译产物、启动脚本、探针、日志、样本备份 —— 不入库
+/_verify/
