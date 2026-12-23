@@ -726,9 +726,15 @@ func (s *DataSourceService) lockManualSync(dsID string) func() {
 	return mu.Unlock
 }
 
+// 同步触发来源，持久化进 DataSourceSyncPayload.Trigger。
+const (
+	syncTriggerManual  = "manual"
+	syncTriggerRebuild = "rebuild"
+)
+
 // ManualSync triggers an immediate sync for a data source
 func (s *DataSourceService) ManualSync(ctx context.Context, dsID string) (*types.SyncLog, error) {
-	return s.enqueueSync(ctx, dsID, false, "manual")
+	return s.enqueueSync(ctx, dsID, false, syncTriggerManual)
 }
 
 // ForceRebuild 强制重建索引：丢掉游标、把范围内全部文件重新登记并重新解析。
@@ -740,7 +746,7 @@ func (s *DataSourceService) ForceRebuild(ctx context.Context, dsID string) (*typ
 	if err := s.checkForceRebuildCooldown(dsID); err != nil {
 		return nil, err
 	}
-	syncLog, err := s.enqueueSync(ctx, dsID, true, "rebuild")
+	syncLog, err := s.enqueueSync(ctx, dsID, true, syncTriggerRebuild)
 	if err != nil {
 		return nil, err
 	}
@@ -2439,6 +2445,12 @@ func (s *DataSourceService) processSyncStreaming(
 		// after the run succeeds below; a failure keeps it so the retry
 		// resumes the upgraded pass from its checkpoint.
 		forceFull = true
+	}
+	// 只有用户显式“强制重建”（trigger=rebuild）才要求本地目录连接器忽略指纹
+	// 与失败退避，把全部文件重新投递解析。定时全量/全量模式轮次不在此列，
+	// 仍由 localfolder 指纹保证“全量扫描不重解析”（S2），删除基线也不受影响。
+	if payload.Trigger == syncTriggerRebuild {
+		ctx = datasource.WithForceReparse(ctx)
 	}
 	attempt, maxRetry := taskRetryState(ctx)
 	// 全量轮次首轮丢弃游标，让不支持 FullStreaming 的连接器也重新拉全量；

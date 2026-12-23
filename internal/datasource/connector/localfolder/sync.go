@@ -98,6 +98,9 @@ func (r *syncRun) recordBackoff(rel string) {
 // scan 遍历目录，指纹未变则跳过（并告知 service"这一项是健康的"），
 // 变了或新增才登记。
 func (r *syncRun) scan() error {
+	// 用户显式“强制重建”时忽略指纹与失败退避快路径，让范围内每个文件重新
+	// emit 给 service 重解析；Files/FullSyncBaseline 原样保留，删除对账不受影响。
+	forceReparse := datasource.ForceReparseEnabled(r.ctx)
 	stats, err := r.cfg.walk(r.ctx, func(f fileEntry) error {
 		if r.seen[f.Rel] {
 			return nil
@@ -110,16 +113,18 @@ func (r *syncRun) scan() error {
 			delete(r.cur.Excluded, f.Rel)
 			r.cur.Files[f.Rel] = ""
 		}
-		if fail, ok := r.cur.Failed[f.Rel]; ok && fail.Fingerprint == stamp && time.Now().Before(fail.NextAt) {
-			// 同一份内容仍在退避窗口内：不再重复解析，但必须视为"仍在源端"，
-			// 否则会被删除对账误判为源文件缺失。
-			datasource.RecordUnchangedItem(r.h)
-			r.recordBackoff(f.Rel)
-			return nil
-		}
-		if r.cur.Files[f.Rel] == stamp {
-			datasource.RecordUnchangedItem(r.h)
-			return nil
+		if !forceReparse {
+			if fail, ok := r.cur.Failed[f.Rel]; ok && fail.Fingerprint == stamp && time.Now().Before(fail.NextAt) {
+				// 同一份内容仍在退避窗口内：不再重复解析，但必须视为"仍在源端"，
+				// 否则会被删除对账误判为源文件缺失。
+				datasource.RecordUnchangedItem(r.h)
+				r.recordBackoff(f.Rel)
+				return nil
+			}
+			if r.cur.Files[f.Rel] == stamp {
+				datasource.RecordUnchangedItem(r.h)
+				return nil
+			}
 		}
 		if err := r.emit(buildItem(f)); err != nil {
 			if errors.Is(err, datasource.ErrItemIngestFailed) {

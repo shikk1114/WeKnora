@@ -183,6 +183,28 @@ func RecordUnchangedItem(h StreamHandler) {
 	}
 }
 
+// forceReparseCtxKey 是 WithForceReparse 注入的进程内信号，不持久化到游标。
+type forceReparseCtxKey struct{}
+
+// WithForceReparse 告诉基于增量指纹跳过未变化条目的连接器：本轮即使指纹
+// 命中也要重新产出条目（用户显式触发的“强制重建”）。删除对账基线不受影响，
+// 连接器仍应保留上一轮清单用于识别源端消失的文件。
+func WithForceReparse(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, forceReparseCtxKey{}, true)
+}
+
+// ForceReparseEnabled 报告本轮是否要求忽略增量指纹与失败退避快路径。
+func ForceReparseEnabled(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	enabled, _ := ctx.Value(forceReparseCtxKey{}).(bool)
+	return enabled
+}
+
 // FullSyncWithCursor is optional. The batch sync path uses it for ForceFull and
 // sync_mode=full so a connector can re-fetch every document while still
 // reconciling deletions against the previous cursor. Connectors that omit it
