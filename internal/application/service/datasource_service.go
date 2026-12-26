@@ -1151,6 +1151,17 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 		}
 	}
 
+	// [local-folder] 二开：把"上一轮已产出、但后台解析失败"的路径交回连接器重扫（DT-1）。
+	// 异步解析结果对游标不可见，文件 mtime 不变就永远不会重来；这里按 30 分钟窗口
+	// 限流后重新产出，既让失败文档能自愈，又不会让坏文件每轮硬重试。
+	if ds.Type == types.ConnectorTypeLocalFolder {
+		if retryPaths := s.localFolderFailedRetryPaths(ctx, ds); len(retryPaths) > 0 {
+			logger.Infof(ctx, "[local-folder] re-emitting %d document(s) whose parse failed earlier",
+				len(retryPaths))
+			ctx = datasource.WithRetryPaths(ctx, retryPaths)
+		}
+	}
+
 	// Streaming path: connectors that support it interleave fetch→ingest→
 	// checkpoint so a large sync bounds memory and resumes after a timeout
 	// instead of restarting (Tencent/WeKnora#2136). Others fall back below.

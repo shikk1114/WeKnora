@@ -2,6 +2,7 @@ package datasource
 
 import (
 	"context"
+	"strings"
 	"sync/atomic"
 
 	"github.com/Tencent/WeKnora/internal/types"
@@ -203,6 +204,40 @@ func ForceReparseEnabled(ctx context.Context) bool {
 	}
 	enabled, _ := ctx.Value(forceReparseCtxKey{}).(bool)
 	return enabled
+}
+
+// retryPathsCtxKey 是"这些路径上一轮已产出但后续处理失败、要求本轮重扫"的
+// 进程内信号，不持久化到游标。
+type retryPathsCtxKey struct{}
+
+// WithRetryPaths 告诉基于增量指纹跳过未变化条目的连接器：这些源端路径即使
+// mtime/size 没变也必须重新产出。典型场景是本地目录的文件已经入过库、但后台
+// 解析失败，游标里却留着它的指纹，不重扫就永远停在 failed（DT-1）。
+//
+// 路径语义由连接器决定（本地目录用相对路径）。空列表返回原 ctx，不产生额外分配。
+func WithRetryPaths(ctx context.Context, paths []string) context.Context {
+	if ctx == nil || len(paths) == 0 {
+		return ctx
+	}
+	set := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		if p = strings.TrimSpace(p); p != "" {
+			set[p] = true
+		}
+	}
+	if len(set) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, retryPathsCtxKey{}, set)
+}
+
+// RetryPaths 返回本轮需要忽略指纹强制重扫的路径集合；没有则返回 nil。
+func RetryPaths(ctx context.Context) map[string]bool {
+	if ctx == nil {
+		return nil
+	}
+	set, _ := ctx.Value(retryPathsCtxKey{}).(map[string]bool)
+	return set
 }
 
 // FullSyncWithCursor is optional. The batch sync path uses it for ForceFull and

@@ -101,6 +101,8 @@ func (r *syncRun) scan() error {
 	// 用户显式“强制重建”时忽略指纹与失败退避快路径，让范围内每个文件重新
 	// emit 给 service 重解析；Files/FullSyncBaseline 原样保留，删除对账不受影响。
 	forceReparse := datasource.ForceReparseEnabled(r.ctx)
+	// 上一轮已产出、但后台解析失败的路径：本轮要忽略指纹重新登记（DT-1）。
+	retryPaths := datasource.RetryPaths(r.ctx)
 	stats, err := r.cfg.walk(r.ctx, func(f fileEntry) error {
 		if r.seen[f.Rel] {
 			return nil
@@ -120,6 +122,12 @@ func (r *syncRun) scan() error {
 				datasource.RecordUnchangedItem(r.h)
 				r.recordBackoff(f.Rel)
 				return nil
+			}
+			if retryPaths[f.Rel] {
+				// 后台解析失败过的文件：清掉指纹，本轮重新产出一遍，让知识记录从
+				// failed 重新排进解析队列。上面的失败退避判断已经拦在最前面，
+				// 坏文件不会因为这里被每轮硬重试。
+				delete(r.cur.Files, f.Rel)
 			}
 			if r.cur.Files[f.Rel] == stamp {
 				datasource.RecordUnchangedItem(r.h)
