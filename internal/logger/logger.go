@@ -39,6 +39,24 @@ func (s *ansiStripWriter) Write(p []byte) (int, error) {
 	return len(p), err
 }
 
+// logFanout 依次写入多个目标，任一路失败都不影响其它路。
+//
+// 二开（DK-2）：官方原实现用 io.MultiWriter(os.Stdout, file)，而 MultiWriter 遇到
+// 第一个 writer 出错就直接返回、后面的一律不写。桌面版以 GUI 方式启动时没有有效
+// 控制台句柄，os.Stdout 的 Write 会返回 "The handle is invalid"（logrus 会打印
+// "Failed to write to log"），于是文件日志永远为空——这是桌面版"主程序没有日志"
+// 的直接原因。后端服务（cmd/server）stdout 正常，行为不受影响。
+type logFanout []io.Writer
+
+func (f logFanout) Write(p []byte) (int, error) {
+	for _, w := range f {
+		// 故意丢弃单个目标的错误：日志是尽力而为的输出，
+		// 一路不可用不应牵连另一路，也不该把噪音刷到 stderr。
+		_, _ = w.Write(p)
+	}
+	return len(p), nil
+}
+
 // LogLevel 日志级别类型
 type LogLevel string
 
@@ -255,7 +273,7 @@ func ConfigureFromEnv() {
 			fmt.Fprintf(os.Stderr, "logger: failed to open log file %s: %v\n", logPath, err)
 		} else {
 			activeLogFile = file
-			writer = io.MultiWriter(os.Stdout, &ansiStripWriter{w: file})
+			writer = logFanout{os.Stdout, &ansiStripWriter{w: file}}
 		}
 	}
 

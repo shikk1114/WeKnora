@@ -207,6 +207,9 @@ func main() {
 	}
 	// noduckdb 构建没有 duckdb 驱动，兜底钉死占位引擎（见 duckdb_default_off.go）。
 	applyDesktopDuckDBDefault()
+	// 桌面默认放行本机回环，否则「自定义模型 + 127.0.0.1」必然被 SSRF 校验拒绝。
+	// 必须在容器构建（SystemSetting 预加载）之前注入（DT-2）。
+	applyDesktopSSRFDefaults()
 	// wails dev picks up the repo .env, which may ask for Redis streams
 	// without REDIS_ADDR. go-redis then dials localhost:6379 and aborts
 	// startup. Lite has no Redis; keep the in-memory stream manager.
@@ -216,6 +219,9 @@ func main() {
 	}
 	configureDesktopStorage(execPath)
 	configureDesktopFileStorage(execPath)
+	// 打包形态没有终端窗口：先定好日志落盘位置，再让 logger 读环境变量，
+	// 否则 Windows 安装版只有 docreader.log，主程序日志直接丢进 stdout（DK-2）。
+	applyDesktopLogPath(configRoot, hasConfigRoot)
 	logger.ConfigureFromEnv()
 
 	// The installer ships a self-contained docreader runtime; start it when
@@ -238,6 +244,13 @@ func main() {
 	runtime.SilenceGinRouteSpam()
 	// Provision the signing key first so the startup banner reflects it
 	// instead of warning about a key the desktop is about to create.
+	// AES 先于签名密钥：ensureDesktopSigningKey 会看 utils.SystemHMACKey()
+	// （回落到 SYSTEM_AES_KEY）决定复用还是单独生成 JWT secret。
+	if err := ensureDesktopAESKey(); err != nil {
+		// 不阻断启动：与官方"未配置即不加密"一致，但必须留痕，不能静默明文存凭据。
+		logger.Errorf(context.Background(),
+			"desktop credential key unavailable, stored credentials will stay unencrypted: %v", err)
+	}
 	if err := ensureDesktopSigningKey(); err != nil {
 		panic(fmt.Sprintf("initialize desktop signing key: %v", err))
 	}

@@ -73,7 +73,13 @@ ManifestDPIAware true
 #!finalize 'signtool --file "%1"'
 
 Name "${INFO_PRODUCTNAME}"
-OutFile "..\..\bin\${INFO_PROJECTNAME}-${ARCH}-installer.exe" # Name of the installer's file.
+; Output name is overridable (makensis -DOUTNAME=xxx) so a rebuild can still
+; produce a package when the previous one is held open by Defender or a stale
+; process. The default name is unchanged, so build-desktop.ps1 needs no edit.
+!ifndef OUTNAME
+    !define OUTNAME "${INFO_PROJECTNAME}-${ARCH}-installer.exe"
+!endif
+OutFile "..\..\bin\${OUTNAME}" # Name of the installer's file.
 InstallDir "D:\Program Files (x86)\${INFO_COMPANYNAME}\${INFO_PRODUCTNAME}" # Default installing folder; falls back to $PROGRAMFILES64 in .onInit when drive D: is absent.
 ShowInstDetails show # This will always show the installation details.
 
@@ -108,8 +114,22 @@ Section
         File /r "..\..\..\..\..\web\*"
         SetOutPath $INSTDIR
     !endif
-    !if /FileExists "..\..\..\..\..\.env.lite"
-        File "..\..\..\..\..\.env.lite"
+    ; --- Local patch: config template ---------------------------------------
+    ; Ship .env.lite.dist (no keys / email / developer absolute paths) and
+    ; rename it to .env.lite. The repo-root .env.lite is a developer config and
+    ; must never be packaged: it carries paths like LOG_PATH=E:\workspace\...,
+    ; which silently loses every main-process log on an installed machine.
+    ; Upgrades must NOT overwrite an existing .env.lite: it can hold keys that
+    ; were generated on first install, and replacing them would make stored
+    ; encrypted credentials unreadable.
+    !if /FileExists "..\..\..\..\..\.env.lite.dist"
+        SetOutPath $INSTDIR
+        IfFileExists "$INSTDIR\.env.lite" env_lite_kept 0
+        File /oname=.env.lite "..\..\..\..\..\.env.lite.dist"
+        Goto env_lite_done
+      env_lite_kept:
+        DetailPrint "Keep existing .env.lite (holds per-install keys)"
+      env_lite_done:
     !endif
     ; gojieba Chinese-segmentation dictionaries (runtime dependency, loaded
     ; from ./dict next to the exe; module cache is absent on end-user PCs).
