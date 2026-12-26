@@ -258,16 +258,48 @@ class TestSandboxExecutorMock(unittest.TestCase):
         process.stdout.close.assert_called_once_with()
         process.stderr.close.assert_called_once_with()
 
-    def test_non_posix_timeout_kills_direct_child_and_reaps_process(self):
+    def test_windows_converter_env_is_sealed(self):
+        process = _mock_process()
+        process.communicate.return_value = (b"", b"")
+        process.returncode = 0
+
+        with (
+            patch("docreader.parser.office_process.sys.platform", "win32"),
+            patch(
+                "docreader.parser.office_process.subprocess.Popen", return_value=process
+            ) as popen,
+            patch.dict(
+                os.environ,
+                {"GRPC_AUTH_TOKEN": "secret", "OPENAI_API_KEY": "sk-test"},
+            ),
+        ):
+            _, _, code = SandboxExecutor().execute_in_sandbox(
+                ["soffice.exe", "--headless"]
+            )
+
+        self.assertEqual(code, 0)
+        # Windows has no sandbox-exec equivalent: the local converter runs
+        # directly, without the POSIX/macOS launcher prefix.
+        self.assertEqual(popen.call_args.args[0], ["soffice.exe", "--headless"])
+        env = popen.call_args.kwargs["env"]
+        self.assertNotIn("GRPC_AUTH_TOKEN", env)
+        self.assertNotIn("OPENAI_API_KEY", env)
+        self.assertEqual(env["TEMP"], env["HOME"])
+        self.assertEqual(env["APPDATA"], env["HOME"])
+        self.assertIn("SystemRoot", env)
+
+    def test_windows_timeout_kills_process_tree(self):
         process = _mock_process()
         process.communicate.side_effect = [subprocess.TimeoutExpired(["soffice"], 1)]
         process.wait.return_value = 0
 
         with (
+            patch("docreader.parser.office_process.sys.platform", "win32"),
             patch("docreader.parser.office_process.os.name", "nt"),
             patch(
                 "docreader.parser.office_process.subprocess.Popen", return_value=process
             ) as popen,
+            patch("docreader.parser.office_process.subprocess.run") as run,
             patch("docreader.parser.office_process.os.killpg", create=True) as killpg,
         ):
             with self.assertRaisesRegex(RuntimeError, "timeout after 1"):
@@ -280,7 +312,14 @@ class TestSandboxExecutorMock(unittest.TestCase):
             env=ANY,
             start_new_session=False,
         )
-        process.kill.assert_called_once_with()
+        # Windows: soffice.exe hands work to soffice.bin, so the whole tree has
+        # to be killed instead of only the direct child.
+        run.assert_called_once()
+        self.assertEqual(
+            list(run.call_args.args[0]),
+            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+        )
+        process.kill.assert_not_called()
         killpg.assert_not_called()
         self.assertEqual(process.communicate.call_args_list, [call(timeout=1)])
         self.assertEqual(process.wait.call_args_list, [call(timeout=1.0)])

@@ -5,12 +5,12 @@ from __future__ import annotations
 import io
 import logging
 import os
-import subprocess
 import tempfile
 import time
 from pathlib import Path
 from typing import Optional
 
+from docreader.parser import office_process
 from docreader.parser.office_process import SandboxExecutor
 
 logger = logging.getLogger(__name__)
@@ -130,19 +130,11 @@ def normalize_excel_bytes(content: bytes, file_type: str | None = None) -> bytes
 
 
 def find_soffice() -> Optional[str]:
-    possible_paths = [
-        "/usr/bin/soffice",
-        "/usr/lib/libreoffice/program/soffice",
-        "/opt/libreoffice25.2/program/soffice",
-        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
-        "C:\\Program Files\\LibreOffice\\program\\soffice.exe",
-        "C:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe",
-    ]
-    for path in possible_paths:
-        if path and os.path.exists(path):
-            return path
+    """Locate the LibreOffice binary via the shared office discovery helper.
 
-    result = subprocess.run(["which", "soffice"], capture_output=True, text=True)
-    if result.returncode == 0 and result.stdout.strip():
-        return result.stdout.strip()
-    return None
+    The previous implementation only probed a few hardcoded C:\\ paths and then
+    shelled out to `which`, which does not exist on Windows: conversion of
+    legacy .xls/.et workbooks crashed with FileNotFoundError instead of
+    returning None, and an install on any other drive was invisible.
+    """
+    return office_process.find_soffice()

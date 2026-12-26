@@ -1,89 +1,20 @@
-import glob
 import logging
 import os
 import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import Optional
 
 import textract
 
 from docreader.models.document import Document
 from docreader.parser.docx2_parser import Docx2Parser
 from docreader.parser.docx_merge import fill_vertical_merged_cells_docx
-from docreader.parser.office_process import SandboxExecutor
+from docreader.parser.office_process import SandboxExecutor, find_soffice
 from docreader.utils.tempfile import TempDirContext, TempFileContext
 
 logger = logging.getLogger(__name__)
-
-
-def _windows_registry_soffice_paths() -> List[str]:
-    """Read candidate soffice.exe paths from the Windows registry."""
-    if os.name != "nt":
-        return []
-    try:
-        import winreg
-    except ImportError:  # pragma: no cover - non-Windows interpreters
-        return []
-
-    keys = [
-        (
-            winreg.HKEY_LOCAL_MACHINE,
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\soffice.exe",
-        ),
-        (
-            winreg.HKEY_LOCAL_MACHINE,
-            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\soffice.exe",
-        ),
-        (
-            winreg.HKEY_CURRENT_USER,
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\soffice.exe",
-        ),
-    ]
-    found: List[str] = []
-    for hive, key in keys:
-        try:
-            with winreg.OpenKey(hive, key) as handle:
-                value, _ = winreg.QueryValueEx(handle, None)
-        except OSError:
-            continue
-        if value:
-            found.append(str(value).strip().strip('"'))
-    return found
-
-
-def _windows_libreoffice_scan_paths() -> List[str]:
-    """Scan common install roots for versioned LibreOffice directories."""
-    if os.name != "nt":
-        return []
-
-    roots = set()
-    for env_name in ("PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432"):
-        value = os.environ.get(env_name)
-        if value:
-            roots.add(value)
-    for letter in "CDEFGHIJ":
-        for sub in (r"Program Files", r"Program Files (x86)", ""):
-            candidate = f"{letter}:\\{sub}" if sub else f"{letter}:\\"
-            try:
-                if os.path.isdir(candidate):
-                    roots.add(candidate)
-            except OSError:
-                continue
-
-    found: List[str] = []
-    for root in roots:
-        for pattern in (
-            "LibreOffice*/program/soffice.exe",
-            "LibreOffice/program/soffice.exe",
-            "OpenOffice*/program/soffice.exe",
-        ):
-            try:
-                found.extend(glob.glob(os.path.join(root, pattern)))
-            except OSError:
-                continue
-    return found
 
 
 class DocParser(Docx2Parser):
@@ -310,29 +241,9 @@ class DocParser(Docx2Parser):
         Returns:
             Executable path, or None if not found
         """
-        # Common LibreOffice/OpenOffice executable paths
-        possible_paths = [
-            # Linux
-            "/usr/bin/soffice",
-            "/usr/lib/libreoffice/program/soffice",
-            "/opt/libreoffice25.2/program/soffice",
-            # macOS
-            "/Applications/LibreOffice.app/Contents/MacOS/soffice",
-            # Windows
-            "C:\\Program Files\\LibreOffice\\program\\soffice.exe",
-            "C:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe",
-            "D:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe",
-            "D:\\Program Files\\LibreOffice\\program\\soffice.exe",
-        ]
-        # Registry and multi-drive discovery cover installs that no fixed list
-        # can predict (E:\LibreOffice, D:\LibreOffice 25.2, custom folders).
-        possible_paths.extend(_windows_registry_soffice_paths())
-        possible_paths.extend(_windows_libreoffice_scan_paths())
-        return self._try_find_executable_path(
-            executable_name="soffice",
-            possible_path=possible_paths,
-            environment_variable=["LIBREOFFICE_PATH", "SOFFICE_PATH"],
-        )
+        # Shared with the spreadsheet/slide converters so one discovery path
+        # serves every office format (registry + multi-drive scan included).
+        return find_soffice()
 
     def _try_find_antiword(self) -> Optional[str]:
         """Find antiword executable path

@@ -205,6 +205,8 @@ func main() {
 	if err := loadDesktopEnv(configRoot, hasConfigRoot); err != nil {
 		panic(err)
 	}
+	// noduckdb 构建没有 duckdb 驱动，兜底钉死占位引擎（见 duckdb_default_off.go）。
+	applyDesktopDuckDBDefault()
 	// wails dev picks up the repo .env, which may ask for Redis streams
 	// without REDIS_ADDR. go-redis then dials localhost:6379 and aborts
 	// startup. Lite has no Redis; keep the in-memory stream manager.
