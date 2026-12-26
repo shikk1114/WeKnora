@@ -42,8 +42,9 @@ func applyDesktopLogPath(configRoot string, hasConfigRoot bool) {
 	if desktopLogPathAccepted(raw, base) {
 		return
 	}
-	// logger 这时还没初始化，只能写 stderr；打包形态下 stderr 也可能看不到，
-	// 所以结论同时会出现在启动后的 app.log 首屏里。
+	// logger 这时还没初始化，只能写 stderr；打包形态下 stderr 通常没有接收方
+	// （从开始菜单启动时），所以这段提示多半看不到。要确认最终生效的路径，
+	// 看 logs\app.log 是否在增长即可——logger 初始化后用的就是这个值。
 	fmt.Fprintf(os.Stderr,
 		"logger: LOG_PATH %q is outside the install/user dirs; using %s\n", raw, defaultPath)
 	_ = os.Setenv("LOG_PATH", defaultPath)
