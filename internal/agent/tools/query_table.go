@@ -153,7 +153,7 @@ func (t *TableLoader) Query(ctx context.Context, schema *TableSchema, q TableQue
 	if schema == nil || !t.loadedTables[schema.TableName] {
 		return tableQueryError(errors.New("table is not loaded in this session"))
 	}
-	plan, err := compileTableQuery(schema, q)
+	plan, err := compileTableQueryWith(schema, q, t.dialect)
 	if err != nil {
 		return tableQueryError(err)
 	}
