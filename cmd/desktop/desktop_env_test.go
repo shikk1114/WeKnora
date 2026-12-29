@@ -5,6 +5,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -17,6 +18,12 @@ func writeConfig(t *testing.T, root string) {
 }
 
 func TestDesktopConfigRootPrefersThePackagedResources(t *testing.T) {
+	// [windows] 二开：".app/Contents/Resources" 是 macOS bundle 布局，Windows 上
+	// desktopConfigRoot 走可执行文件同级的另一条分支，此断言在该平台不成立，
+	// 属平台差异而非实现缺陷，故跳过而不是改断言。
+	if runtime.GOOS == "windows" {
+		t.Skip("macOS .app bundle layout only; Windows resolves the config root from the executable dir")
+	}
 	base := t.TempDir()
 	contents := filepath.Join(base, "WeKnora Lite.app", "Contents")
 	writeConfig(t, filepath.Join(contents, "Resources"))

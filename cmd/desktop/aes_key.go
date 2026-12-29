@@ -12,7 +12,8 @@ import (
 )
 
 // ensureDesktopAESKey 在首次安装（SYSTEM_AES_KEY 未设置）时生成凭据加密密钥，
-// 落盘到 %APPDATA%\WeKnora Lite\aes.key，并注入当前进程。
+// 落盘到 <业务数据根>/keys/aes.key（DK-5：不再用 %APPDATA%\WeKnora Lite —— 那里会被
+// 卸载脚本整目录删掉，见 key_dir.go），并注入当前进程。
 //
 // 三条边界：
 //  1. 已配置且能解出 32 字节 → 原样使用，绝不替换。换钥匙会让库里已加密的
@@ -31,11 +32,11 @@ func ensureDesktopAESKey() error {
 	if strings.TrimSpace(os.Getenv("SYSTEM_AES_KEY")) != "" {
 		return nil
 	}
-	dir, err := os.UserConfigDir()
+	dir, err := resolveDesktopKeyDir()
 	if err != nil {
 		return err
 	}
-	return ensureDesktopAESKeyInDir(filepath.Join(dir, "WeKnora Lite"))
+	return ensureDesktopAESKeyInDir(dir)
 }
 
 // ensureDesktopAESKeyInDir 是 ensureDesktopAESKey 的可测内核：只依赖传入目录，

@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	stdruntime "runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -217,12 +219,15 @@ func main() {
 		strings.EqualFold(strings.TrimSpace(os.Getenv("STREAM_MANAGER_TYPE")), stream.TypeRedis) {
 		_ = os.Setenv("STREAM_MANAGER_TYPE", stream.TypeMemory)
 	}
-	configureDesktopStorage(execPath)
-	configureDesktopFileStorage(execPath)
 	// 打包形态没有终端窗口：先定好日志落盘位置，再让 logger 读环境变量，
 	// 否则 Windows 安装版只有 docreader.log，主程序日志直接丢进 stdout（DK-2）。
 	applyDesktopLogPath(configRoot, hasConfigRoot)
 	logger.ConfigureFromEnv()
+	// 数据落点必须排在 logger 之后：configureDesktopStorage 要写"库落在哪、
+	// 从哪迁移来的"两行日志，排在前面会写进默认 stdout 而丢掉（实测 20261227
+	// 包就是这样，库迁对了但日志没有）。两者互不依赖，只是执行顺序问题。
+	configureDesktopStorage(execPath)
+	configureDesktopFileStorage(execPath)
 
 	// The installer ships a self-contained docreader runtime; start it when
 	// nothing is already listening. Non-fatal: the app still opens, only
@@ -450,6 +455,12 @@ func main() {
 				inject := fmt.Sprintf(`try{window.__WEKNORA_API_BASE__=%s}catch(e){}`, strconv.Quote(apiRoot))
 				wailsruntime.WindowExecJS(ctx, inject)
 			}
+			// 上传走哪条通道（UP-1）。前端据此决定 multipart 发往内嵌端口还是
+			// 交给资源服务转发；默认 direct，desktop-prefs.json 可改回 proxy。
+			wailsruntime.WindowExecJS(ctx, fmt.Sprintf(
+				`try{window.__WEKNORA_UPLOAD_TRANSPORT__=%s}catch(e){}`,
+				strconv.Quote(LoadUploadTransport()),
+			))
 			if lan := strings.TrimSpace(app.apiLanBaseURL); lan != "" {
 				injectLan := fmt.Sprintf(`try{window.__WEKNORA_API_LAN_BASE__=%s}catch(e){}`, strconv.Quote(lan))
 				wailsruntime.WindowExecJS(ctx, injectLan)
@@ -471,28 +482,131 @@ func main() {
 	}
 }
 
+// configureDesktopStorage 把 SQLite 库钉到 ~/.weknora/data，与
+// configureDesktopFileStorage 的文件目录同根（DK-3）。
+//
+// 历史问题：本函数原来第一行就判断 execPath 是否含 ".app/Contents/MacOS"，
+// 只有 macOS .app 才继续，Windows/Linux 直接 return。于是
+// DB_PATH=./data/weknora.db 这个相对路径落在"进程工作目录"——
+// 快捷方式的起始位置决定库在哪，换个目录启动就开出一个空库；
+// 而上传文件早已被钉到 ~/.weknora/data/files，库与文件分家，
+// 卸载重装后出现"文件还在、记录没了"。
+//
+// 现在三平台统一：appSupport = ~/.weknora，库落其 data 子目录，
+// 与 files 同父目录，卸载/重装不丢，备份只需拿一个目录。
+// 用户把 DB_PATH 写成绝对路径时仍然以绝对路径为准（将来做"自选库位置"走这条，不用改结构）。
 func configureDesktopStorage(execPath string) {
-	if execPath == "" || !strings.Contains(execPath, ".app/Contents/MacOS") {
-		return
+	if execPath == "" {
+		if exe, err := os.Executable(); err == nil {
+			execPath = exe
+		}
 	}
-
-	appSupportDir, err := defaultMacAppSupportDir(execPath)
+	home, err := os.UserHomeDir()
 	if err != nil {
-		logger.Warnf(context.Background(), "Failed to resolve app support dir: %v", err)
+		logger.Warnf(context.Background(), "Failed to resolve home dir for desktop storage: %v", err)
+		return
+	}
+	appSupportDir := desktopAppSupportDir(home)
+
+	// 显式绝对路径是用户自己的选择：不迁移、不覆盖、不猜。
+	if raw := strings.TrimSpace(os.Getenv("DB_PATH")); raw != "" && filepath.IsAbs(raw) {
+		logger.Infof(context.Background(), "Desktop database path kept from DB_PATH: %s", raw)
 		return
 	}
 
-	legacyResourcesDir := filepath.Join(filepath.Dir(filepath.Dir(execPath)), "Resources")
 	targetDataDir := filepath.Join(appSupportDir, "data")
-	migrateLegacyDesktopData(legacyResourcesDir, targetDataDir)
+	migrateDesktopDataCopy(desktopLegacyDataDirs(execPath, home), targetDataDir)
 
 	dbPath := resolveDesktopDataPath(os.Getenv("DB_PATH"), filepath.Join("data", "weknora.db"), appSupportDir)
-
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 		logger.Warnf(context.Background(), "Failed to create desktop DB directory %s: %v", filepath.Dir(dbPath), err)
+		return
 	}
-
 	_ = os.Setenv("DB_PATH", dbPath)
+	logger.Infof(context.Background(), "Desktop database path: %s", dbPath)
+}
+
+// desktopLegacyDataDirs 返回可能残留旧库的目录，按优先级排列。
+// 只用于"新位置还没有库"时的一次性复制迁移。
+func desktopLegacyDataDirs(execPath, home string) []string {
+	dirs := make([]string, 0, 3)
+	if stdruntime.GOOS == "darwin" {
+		// macOS 旧位置：~/Library/Application Support/WeKnora Lite/data
+		if appSupport, err := defaultMacAppSupportDir(execPath); err == nil &&
+			filepath.Clean(appSupport) != filepath.Clean(desktopAppSupportDir(home)) {
+			dirs = append(dirs, filepath.Join(appSupport, "data"))
+		}
+	}
+	if execPath != "" {
+		// Windows/Linux 旧位置：可执行文件所在目录的 data
+		// （快捷方式起始位置被安装器设成安装目录，历史上库就落在这里）。
+		dirs = append(dirs, filepath.Join(filepath.Dir(execPath), "data"))
+	}
+	if wd, err := os.Getwd(); err == nil {
+		dirs = append(dirs, filepath.Join(wd, "data"))
+	}
+	return dirs
+}
+
+// migrateDesktopDataCopy 把旧位置的库复制到统一位置。
+//
+// 三条硬约束：
+//  1. 目标位置已经有库就不动——不覆盖用户可能更新的数据；
+//  2. 一律复制、不移动、不删源：旧库所在的安装目录会随卸载消失，留着让用户自己决定；
+//  3. WAL/SHM 一起复制，否则恢复出来的是旧快照（dt-1 实测过 4 MB 未 checkpoint 的 WAL）。
+func migrateDesktopDataCopy(legacyDirs []string, targetDataDir string) {
+	if _, err := os.Stat(filepath.Join(targetDataDir, "weknora.db")); err == nil {
+		return
+	}
+	for _, legacyDir := range legacyDirs {
+		legacyDB := filepath.Join(legacyDir, "weknora.db")
+		info, err := os.Stat(legacyDB)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		if err := os.MkdirAll(targetDataDir, 0o755); err != nil {
+			logger.Warnf(context.Background(), "Failed to create desktop data dir %s: %v", targetDataDir, err)
+			return
+		}
+		copied := 0
+		for _, name := range []string{"weknora.db", "weknora.db-wal", "weknora.db-shm"} {
+			src := filepath.Join(legacyDir, name)
+			if _, err := os.Stat(src); err != nil {
+				continue
+			}
+			if err := copyDesktopFile(src, filepath.Join(targetDataDir, name)); err != nil {
+				logger.Warnf(context.Background(), "Failed to copy desktop database %s: %v", src, err)
+				return
+			}
+			copied++
+		}
+		logger.Infof(context.Background(),
+			"Migrated desktop database from %s to %s (%d files copied, original kept)",
+			legacyDir, targetDataDir, copied)
+		return
+	}
+}
+
+// copyDesktopFile 复制单个文件并保留权限位。
+func copyDesktopFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 // configureDesktopFileStorage points Lite file uploads at ~/.weknora/data/files.
@@ -752,25 +866,6 @@ func desktopPreferredLANIPv4() net.IP {
 		return nil
 	}
 	return la.IP.To4()
-}
-
-func migrateLegacyDesktopData(resourcesDir, targetDataDir string) {
-	legacyDataDir := filepath.Join(resourcesDir, "data")
-	if info, err := os.Stat(legacyDataDir); err != nil || !info.IsDir() {
-		return
-	}
-	if _, err := os.Stat(targetDataDir); err == nil {
-		return
-	}
-	if err := os.MkdirAll(filepath.Dir(targetDataDir), 0o755); err != nil {
-		logger.Warnf(context.Background(), "Failed to create app support parent dir %s: %v", filepath.Dir(targetDataDir), err)
-		return
-	}
-	if err := os.Rename(legacyDataDir, targetDataDir); err != nil {
-		logger.Warnf(context.Background(), "Failed to migrate legacy desktop data from %s to %s: %v", legacyDataDir, targetDataDir, err)
-		return
-	}
-	logger.Infof(context.Background(), "Migrated legacy desktop data to %s", targetDataDir)
 }
 
 func listenWithRetry(addr string, maxRetries int, baseDelay time.Duration) (net.Listener, error) {

@@ -16,12 +16,16 @@ import (
 // encryption key, so upgrading cannot make stored credentials unreadable.
 // The JWT secret is never that AES key: a leaked session secret must not
 // decrypt stored credentials.
+//
+// DK-5（二开）：落点从 %APPDATA%\WeKnora Lite 改到 <业务数据根>/keys
+// （卸载脚本会整目录删掉前者），旧位置的文件由 resolveDesktopKeyDir 一次性复制过来，
+// 旧文件保留以便回退旧版本。理由与官方修复后的退出判据见 key_dir.go。
 func ensureDesktopSigningKey() error {
-	dir, err := os.UserConfigDir()
+	dir, err := resolveDesktopKeyDir()
 	if err != nil {
 		return err
 	}
-	return ensureDesktopSigningKeyInDir(filepath.Join(dir, "WeKnora Lite"))
+	return ensureDesktopSigningKeyInDir(dir)
 }
 
 func ensureDesktopSigningKeyInDir(dir string) error {
