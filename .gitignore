@@ -82,3 +82,6 @@ cgo_shim/*.o
 
 # 本地二开验证目录：编译产物、启动脚本、探针、日志、样本备份 —— 不入库
 /_verify/
+
+# wails 在仓库根直接 `wails build` 时落下的可执行文件
+/desktop.exe
