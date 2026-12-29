@@ -2,7 +2,7 @@
 import axios from "axios";
 import { generateRandomString, MAX_FILE_SIZE_MB, MAX_SKILL_BUNDLE_SIZE_MB } from "./index";
 import i18n from '@/i18n'
-import { getApiBaseUrl } from './api-base';
+import { getApiBaseUrl, resolveUploadUrl } from './api-base';
 import { isSkillBundleUploadUrl } from './uploadLimit';
 import { isTimeoutError, uploadTimeoutMs } from './requestTimeouts';
 import {
@@ -251,13 +251,20 @@ export async function getDown(url: string): Promise<Blob> {
   return res
 }
 
-export function postUpload(
+/**
+ * Multipart upload. Everything that carries a file body goes through here —
+ * knowledge files/folders, audio transcription, chat attachments, skill
+ * bundles — so this is the single place that decides which host the body is
+ * sent to. In the desktop shell that host must be the loopback API port:
+ * the Wails asset-server path drops multipart bodies (see resolveUploadUrl).
+ */
+export async function postUpload(
   url: string,
   data = {},
   onUploadProgress?: (progressEvent: any) => void,
   config: any = {},
 ): Promise<WithStatus<any>> {
-  return instance.post(url, data, {
+  return instance.post(await resolveUploadUrl(url), data, {
     // Uploads are bounded by transfer time, not by the 30s default that suits
     // JSON calls. Derive the budget from the payload so a deployment raising
     // MAX_FILE_SIZE_MB doesn't silently abort its own uploads; an explicit

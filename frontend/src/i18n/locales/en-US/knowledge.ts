@@ -333,6 +333,12 @@ export default {
     localDeleteTrashOption: 'Also move the source file to the system recycle bin',
     localDeleteHint: 'A trashed file can be restored from the recycle bin; without this option only the index is removed and the file stays untouched.',
     localMoveBlockedHint: 'Filing of local folder documents follows the disk layout. Move or rename the file in your file manager instead.',
+    // [desktop-reveal] FG-1: jump from a document row back to the file on disk (desktop build).
+    revealInFolder: 'Show in folder',
+    openSourceFile: 'Open source file',
+    localPathMissing: 'source path is missing',
+    revealActionFailed: 'Could not locate the source file: {reason}',
+    openSourceActionFailed: 'Could not open the source file: {reason}',
     confirmDelete: 'Confirm Delete',
     viewModeGrid: 'Grid view',
     viewModeList: 'List view',
@@ -427,6 +433,7 @@ export default {
     operationNotSupportedForType: 'This operation is not supported for the current knowledge base type',
     allFilesSkippedNoEngine: 'All selected files were skipped due to no available parser engine',
     filesSkippedNoEngine: '{count} file(s) skipped due to no available parser engine',
+  filesEmptySkipped: '{count} empty file(s) (0 bytes) skipped',
     deleteSuccess: 'Knowledge deleted successfully!',
     chunkLoadFailed: 'Failed to load chunks'
   },

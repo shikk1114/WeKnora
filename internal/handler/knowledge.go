@@ -405,6 +405,16 @@ func (h *KnowledgeHandler) CreateKnowledgeFromFile(c *gin.Context) {
 		c.Error(errors.NewBadRequestError(fmt.Sprintf("文件大小不能超过%dMB", maxSizeMB)))
 		return
 	}
+	// 空文件必须拒收。历史教训（B8/UP-2）：桌面版曾经把 multipart 请求体丢了，
+	// 后端照收 0 字节并很快解析成"成功"，于是知识库里出现一批 0 字节、
+	// parse_status=completed 的文档；同时所有空文件的内容哈希相同，还会互相
+	// 判成 duplicate_file。宁可让用户看到明确错误，也不让空文档静默入库。
+	if file.Size == 0 {
+		logger.Warnf(ctx, "Rejecting empty upload: kb=%s filename=%s", kbID,
+			secutils.SanitizeForLog(file.Filename))
+		c.Error(errors.NewBadRequestError("文件内容为空（0 字节），请确认源文件完整后重新上传"))
+		return
+	}
 	if filepath.Separator == '\\' {
 		file.Filename = recoverWindowsMultipartFilename(file)
 	}

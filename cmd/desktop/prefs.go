@@ -18,6 +18,10 @@ type desktopPrefs struct {
 	ProjectDirs    []string `json:"project_dirs,omitempty"`
 	ApprovalMode   string   `json:"approval_mode,omitempty"`
 	SessionRoot    string   `json:"session_root,omitempty"`
+	// UploadTransport 决定前端把 multipart 上传发到哪个 host：
+	// "direct"（默认）直连内嵌 Gin 服务，"proxy" 恢复经 Wails 资源服务的旧路径。
+	// 只用于排障与回退，见 docs/DESKTOP_UPLOAD.md。
+	UploadTransport string `json:"upload_transport,omitempty"`
 }
 
 // Which stances exist, and which of them this build can serve, are decided by
@@ -93,6 +97,21 @@ func LoadDesktopPrefsHTTPPort() int {
 // LoadDesktopHTTPBindPublic returns whether the embedded API server should listen on all interfaces (0.0.0.0).
 func LoadDesktopHTTPBindPublic() bool {
 	return loadDesktopPrefs().HTTPBindPublic
+}
+
+// LoadUploadTransport returns "direct" or "proxy".
+//
+// direct (default): the SPA sends multipart uploads straight to the loopback
+// API port. Wails only intercepts its own startURL host, so these requests
+// reach WebView2's network stack with the body intact.
+// proxy: the pre-fix behaviour, where every request went through the asset
+// server. WebView2 drops multipart bodies on that path, so uploads land as
+// 0-byte files. Kept as a switchable fallback for diagnosis only.
+func LoadUploadTransport() string {
+	if strings.EqualFold(strings.TrimSpace(loadDesktopPrefs().UploadTransport), "proxy") {
+		return "proxy"
+	}
+	return "direct"
 }
 
 // SaveDesktopHTTPPortPreference persists listen port preference. port 0 means use a random free port on each launch.

@@ -1642,6 +1642,12 @@ export default {
     localDeleteTrashOption: '同时把磁盘上的源文件移入系统回收站',
     localDeleteHint: '移入回收站后可从系统回收站恢复；不勾选则只移除索引，原文件保持不动。',
     localMoveBlockedHint: '本地目录文档的归档由磁盘目录决定，请在文件管理器中移动或重命名文件。',
+    // [desktop-reveal] 二开 FG-1：桌面版直接从文档行跳回磁盘原文。
+    revealInFolder: '在文件夹中显示',
+    openSourceFile: '打开源文件',
+    localPathMissing: '缺少源文件路径信息',
+    revealActionFailed: '无法定位源文件：{reason}',
+    openSourceActionFailed: '无法打开源文件：{reason}',
     confirmDelete: '删除',
     viewModeGrid: '卡片视图',
     viewModeList: '列表视图',
@@ -1739,6 +1745,7 @@ export default {
     operationNotSupportedForType: '当前知识库类型不支持该操作',
     allFilesSkippedNoEngine: '所选文件类型暂无可用解析引擎，已全部跳过',
     filesSkippedNoEngine: '{count} 个文件因无可用解析引擎被跳过',
+  filesEmptySkipped: '{count} 个空文件（0 字节）已跳过',
     deleteSuccess: '已删除知识',
     chunkLoadFailed: '分块加载失败',
     infoCard: {

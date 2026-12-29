@@ -24,6 +24,8 @@ export interface FilterUploadFilesResult {
   skippedCount: number
   videoFilteredCount: number
   hiddenFileCount: number
+  /** 0 字节文件；上传它们只会被后端拒收，提前在这里拦下并告知用户。 */
+  emptyFileCount: number
 }
 
 export function filterUploadFiles(
@@ -45,6 +47,7 @@ export function filterUploadFiles(
   let skippedCount = 0
   let videoFilteredCount = 0
   let hiddenFileCount = 0
+  let emptyFileCount = 0
   const multiFile = options.multiFile ?? list.length > 1
 
   for (const file of list) {
@@ -54,6 +57,13 @@ export function filterUploadFiles(
         hiddenFileCount++
         continue
       }
+    }
+
+    // 0 字节文件一定解析不出正文，后端会直接拒收；这里先摘掉，避免
+    // 用户眼睁睁看着一批文件"上传成功"却全是空文档。
+    if (file.size === 0) {
+      emptyFileCount++
+      continue
     }
 
     const fileExt = getUploadFileExt(file)
@@ -70,5 +80,5 @@ export function filterUploadFiles(
     validFiles.push(file)
   }
 
-  return { validFiles, skippedCount, videoFilteredCount, hiddenFileCount }
+  return { validFiles, skippedCount, videoFilteredCount, hiddenFileCount, emptyFileCount }
 }
