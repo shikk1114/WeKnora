@@ -34,6 +34,13 @@ type cursor struct {
 	// Excluded 记录“文件仍在磁盘、但被当前规则挡在扫描外”的路径指纹。
 	// 用于只发一次 excluded 事件；规则恢复后扫描会主动清除并重新登记。
 	Excluded map[string]string `json:"excluded,omitempty"`
+	// PendingReplay 记录"因为缺前置模型（图片缺 VLM、音频缺 ASR）被拒、
+	// 补配后应当重放"的路径指纹。值是当时被拒的 mtime:size。
+	//
+	// 与 Failed 分开的原因：Failed 是内容/环境有问题、重试代价大且有退避；
+	// PendingReplay 是纯配置问题，只要模型就绪就该立即重投，且不应计入失败。
+	// 只有模型就绪时才重投，避免未配模型的知识库每轮重复发出注定被拒的请求（DT-5）。
+	PendingReplay map[string]string `json:"pending_replay,omitempty"`
 }
 
 type failedFile struct {
@@ -90,6 +97,11 @@ func decodeCursor(old *types.SyncCursor) (cursor, error) {
 			return cursor{}, fmt.Errorf("%w: 本地目录排除游标包含非法路径", datasource.ErrInvalidConfig)
 		}
 	}
+	for p := range c.PendingReplay {
+		if normalized, err := normalizeRel(p); err != nil || normalized != p {
+			return cursor{}, fmt.Errorf("%w: 本地目录待重放游标包含非法路径", datasource.ErrInvalidConfig)
+		}
+	}
 	if c.Files == nil {
 		c.Files = make(map[string]string)
 	}
@@ -98,6 +110,9 @@ func decodeCursor(old *types.SyncCursor) (cursor, error) {
 	}
 	if c.Excluded == nil {
 		c.Excluded = make(map[string]string)
+	}
+	if c.PendingReplay == nil {
+		c.PendingReplay = make(map[string]string)
 	}
 	return c, nil
 }

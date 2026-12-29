@@ -43,6 +43,12 @@ var (
 	// cursor and continue syncing remaining items and resources.
 	ErrItemIngestFailed = errors.New("item ingest failed")
 
+	// [local-folder] 二开：前置依赖缺失（图片缺 VLM、音频缺 ASR）导致的跳过。
+	// 与 ErrItemIngestFailed 的区别是"重放一定能成功"：只要用户补配模型，
+	// 同一份内容就能入库，所以不能像永久拒绝那样把指纹推进后再也不回头（DT-5）。
+	// 连接器收到该错误时应把条目转成"待重放"标记，而不是失败或已完成。
+	ErrPrerequisiteSkipped = errors.New("item skipped: prerequisite model not configured")
+
 	// Knowledge base errors
 	ErrKnowledgeBaseNotFound = errors.New("knowledge base not found")
 

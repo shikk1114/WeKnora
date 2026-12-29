@@ -32,6 +32,9 @@ type scanStats struct {
 	TooLarge      int // 超过单文件上限
 	Empty         int // 空文件
 	RetryBackoff  int // 上次失败、尚未到重试时间的文件
+	// AwaitingModel 是"因缺前置模型被拒、正在等模型补齐"的文件数（DT-5）。
+	// 它不是失败，也不重试，所以单独计数：让用户看到"这几张图在等 VLM 配置"。
+	AwaitingModel int
 	Unreadable    int // 无权限读取的目录或文件
 	PathTooLong   int // 路径超过系统上限，系统直接拒绝访问
 	// RootUnreadable 表示根目录本身读不动。此时整棵树的"未出现"都不可信，
@@ -52,6 +55,8 @@ type scanStats struct {
 	TooLargePaths     []string
 	EmptyPaths        []string
 	RetryBackoffPaths []string
+	// AwaitingModelPaths 同上，给出具体是哪些文件在等模型配置。
+	AwaitingModelPaths []string
 	// HiddenStamps 记录本轮"磁盘上有、但带隐藏属性被跳过"的文件及其指纹。
 	// 只用于对账：文件从"被删除"恢复成"存在但隐藏"时，它早已不在游标的
 	// Files 里，若只靠"上一轮登记过却没扫到"这类推断，永远发现不了它回来了。

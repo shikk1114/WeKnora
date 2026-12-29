@@ -897,8 +897,9 @@ func (s *DataSourceService) RetryFailedDocuments(ctx context.Context, dsID strin
 			break
 		}
 		for _, k := range docs {
-			// 同一个知识库可能挂多个本地目录数据源，这里只重试本地目录来源的失败文档。
-			if k.Channel != "" && k.Channel != types.ChannelLocalFolder {
+			// 同一个知识库可能挂多个本地目录数据源，只重试属于本数据源的失败文档。
+			// 旧版记录没有 metadata.datasource_id，退回 channel 判断保持兼容（FG-5）。
+			if !datasource.LocalKnowledgeOwnedBy(ds.ID, k.Channel, k.GetMetadata()) {
 				continue
 			}
 			if _, err := s.knowledgeService.ReparseKnowledge(ctx, k.ID, nil); err != nil {
@@ -1159,6 +1160,12 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 			logger.Infof(ctx, "[local-folder] re-emitting %d document(s) whose parse failed earlier",
 				len(retryPaths))
 			ctx = datasource.WithRetryPaths(ctx, retryPaths)
+		}
+		// [local-folder] 二开：告诉连接器哪些前置模型（图片 VLM / 音频 ASR）已就绪，
+		// 让游标里"曾因缺模型被拒"的条目在普通增量同步里就能补进来，
+		// 而不是逼用户对整个知识库强制重建（DT-5）。
+		if readyExts := s.localFolderPrerequisiteReadyExts(ctx, ds); len(readyExts) > 0 {
+			ctx = datasource.WithPrerequisiteReady(ctx, readyExts)
 		}
 	}
 
@@ -2164,18 +2171,25 @@ func (s *DataSourceService) applyFetchedItem(
 			})
 			return true, nil
 		case errors.As(err, &appErr) && appErr.Code == werrors.ErrImportPrerequisiteMissing:
-			// A missing VLM/ASR prerequisite can never succeed on replay:
-			// the file waits for the operator to configure a model.
-			// Local-folder vaults often carry thousands of pasted images; treating
-			// every one as a failure turns a healthy vault into "16k failed" and
-			// makes a real defect invisible. Record them as skipped with an
-			// actionable reason instead. Other connectors keep the old failure
-			// semantics so a single-file import still surfaces the missing model.
+			// A missing VLM/ASR prerequisite cannot succeed *right now*, but it is
+			// pure configuration: once the operator binds a model the same bytes
+			// import fine. Local-folder vaults often carry thousands of pasted
+			// images; treating every one as a failure turns a healthy vault into
+			// "16k failed" and hides a real defect.
+			//
+			// [local-folder] 二开（DT-5）：本地上传/目录的图片与音频改为"记跳过 +
+			// 交回连接器记为待重放"。与官方的关键差别是游标不再把这类条目当
+			// 永久拒绝：模型补齐后下一轮普通同步会自动补进来，不必全库重建。
+			// 其他连接器（远程源）保持官方语义，避免把远端不可重放项也标成待重放。
 			ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(item.FileName)), ".")
-			if ds.Type == types.ConnectorTypeLocalFolder && IsImageType(ext) {
+			if ds.Type == types.ConnectorTypeLocalFolder && (IsImageType(ext) || IsAudioType(ext)) {
 				result.Skipped++
-				recordSyncSkipReason(result, "image_requires_vlm", itemLabel)
-				return true, nil
+				reason := "image_requires_vlm"
+				if IsAudioType(ext) {
+					reason = "audio_requires_asr"
+				}
+				recordSyncSkipReason(result, reason, itemLabel)
+				return false, fmt.Errorf("%w: %s", datasource.ErrPrerequisiteSkipped, appErr.Message)
 			}
 			result.Failed++
 			recordSyncError(result, types.SyncItemError{
@@ -2350,6 +2364,13 @@ func (h *streamSyncHandler) Emit(ctx context.Context, item types.FetchedItem) er
 	if item.RetryOnFailure && h.result.Failed > failedBefore {
 		h.ingestErr = fmt.Errorf("streamed item %q was not accepted; retry synchronization", item.ExternalID)
 		return h.ingestErr
+	}
+	// [local-folder] 二开（DT-5）：前置模型缺失既不是失败、也不是"已入库"。
+	// 必须在 nonBlocking 归一化之前返回，让连接器把条目转为待重放标记；
+	// 若被吞成 nil，连接器会以为入库成功而推进指纹，模型补齐后再也回不来。
+	if errors.Is(err, datasource.ErrPrerequisiteSkipped) {
+		h.consecutiveIngestFailures = 0
+		return err
 	}
 	if nonBlocking || errors.Is(err, ErrInvalidFileType) {
 		h.nonBlockingFailures++

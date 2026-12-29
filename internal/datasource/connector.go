@@ -240,6 +240,42 @@ func RetryPaths(ctx context.Context) map[string]bool {
 	return set
 }
 
+// prerequisiteReadyCtxKey 是"这些扩展名对应的前置模型已就绪"的进程内信号。
+type prerequisiteReadyCtxKey struct{}
+
+// WithPrerequisiteReady 告诉连接器：这些扩展名（不带点、小写）对应的前置模型
+// 当前已可用，游标里标了"待重放"的条目可以真正重投了。
+//
+// 不注入（或未包含某扩展名）时，连接器必须跳过待重放条目而不是每轮硬试，
+// 否则未配模型的知识库会在每轮同步里重复发出注定被拒的请求（DT-5）。
+func WithPrerequisiteReady(ctx context.Context, exts []string) context.Context {
+	if ctx == nil || len(exts) == 0 {
+		return ctx
+	}
+	set := make(map[string]bool, len(exts))
+	for _, e := range exts {
+		if e = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(e), ".")); e != "" {
+			set[e] = true
+		}
+	}
+	if len(set) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, prerequisiteReadyCtxKey{}, set)
+}
+
+// PrerequisiteReady 报告某扩展名（不带点）的前置模型本轮是否已就绪。
+func PrerequisiteReady(ctx context.Context, ext string) bool {
+	if ctx == nil {
+		return false
+	}
+	set, _ := ctx.Value(prerequisiteReadyCtxKey{}).(map[string]bool)
+	if len(set) == 0 {
+		return false
+	}
+	return set[strings.ToLower(strings.TrimPrefix(ext, "."))]
+}
+
 // FullSyncWithCursor is optional. The batch sync path uses it for ForceFull and
 // sync_mode=full so a connector can re-fetch every document while still
 // reconciling deletions against the previous cursor. Connectors that omit it

@@ -594,6 +594,12 @@ func (s *knowledgeService) processChunks(ctx context.Context,
 	s.endStage(ctx, knowledge.ID, types.StageChunking, types.JSONMap{
 		"chunks_prepared": len(insertChunks), "total_text_chars": totalChunkChars,
 	})
+	// DT-5-② + FG-4：一个可检索字符都没有，就不是"解析成功"。
+	// 只打标记（metadata + 日志），不动 parse_status、不自动重扫，理由见
+	// knowledge_empty_content.go 的文件头。
+	if totalChunkChars == 0 {
+		s.markEmptyContent(ctx, knowledge)
+	}
 
 	// Include the failed window: a composite store can partially succeed.
 	var staged []string
