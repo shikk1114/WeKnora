@@ -631,7 +631,12 @@ export default {
     deleteFailed: '删除失败',
     syncNow: '立即同步',
     syncTriggered: '同步任务已提交',
+  syncDone: '同步完成：新增 {created}，更新 {updated}，删除 {deleted}，跳过 {skipped}',
+  syncDoneFailed: '同步失败：{message}',
     syncFailed: '同步触发失败',
+    syncAlreadyRunning: '已有同步任务正在运行，请等它结束后再试',
+  syncJustTriggered: '同步刚刚已提交，请稍候再试',
+  syncStillRunning: '同步仍在进行中，可在「同步日志」里查看进度',
     // [local-folder] 二开：低频维护动作，强制重建索引 / 补跑失败文档
     rebuildAll: '重建索引（全部重新解析）',
     rebuildAllConfirmTitle: '重建索引',

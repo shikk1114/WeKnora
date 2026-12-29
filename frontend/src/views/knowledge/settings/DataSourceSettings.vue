@@ -42,6 +42,10 @@ const logsDsName = ref('')
 const logsDsType = ref('')
 const pollTimer = ref<number | null>(null)
 const localStatus = ref<Record<string, any>>({})
+// [FG-2] 本次「立即同步」从点击到出回执之间的占位状态（见 handleSync 注释）。
+const pendingSync = ref<Record<string, true>>({})
+// 每个数据源上一次触发的时间戳，仅用于 4 秒内的误连点防护。
+const lastSyncTriggerAt = ref<Record<string, number>>({})
 
 function stopPolling() {
   if (pollTimer.value !== null) {
@@ -134,17 +138,131 @@ async function removeDataSource(ds: DataSource) {
   }
 }
 
+// [FG-2] 「立即同步」的回执与防重。
+//
+// 现场成因（2026-12-28 22:09，见 45 号总账 FG-2 行）：本地目录没有变化时，
+// 一次同步任务 25.88ms 就跑完了（created/updated/skipped 全 0）。于是
+//   ① 按钮上"同步中"几乎闪不出来，用户看到的只是"点了一下什么都没发生"；
+//   ② 上游 0.9.1 的 datasource_service.enqueueSync 已不再用 409 拒绝重复触发
+//      （ErrSyncAlreadyRunning 全仓只剩注释），所以"连点也没提示"不是被拦，
+//      而是根本没有任何反馈。
+// 因此这里做成三段口径，各自含义不同，不要混：
+//   ① 真的在跑（服务端 latest_sync_log.status === 'running'）或刚提交未落地
+//      → 「已有同步任务正在运行」；
+//   ② 上一次触发还在 SYNC_REPEAT_GUARD_MS 内（典型是手抖连点） → 「同步刚刚已
+//      提交」；这条只管"别把一次点击变成两条同步日志"，不影响正常的再次同步；
+//   ③ 同步结束 → 用真实日志状态给带计数的回执。耗时长的同步按真实结束时间弹，
+//      不按固定延时；轮询预算用完仍没结束，就明确说"仍在进行、去日志看进度"，
+//      绝不在没结束时假装完成。
+const SYNC_MIN_FEEDBACK_MS = 800
+// 前 SYNC_FAST_POLL_MAX 次用快节奏（覆盖绝大多数毫秒级/秒级同步）。
+const SYNC_FAST_POLL_MS = 1200
+const SYNC_FAST_POLL_MAX = 15
+// 之后降频，总预算约 8 分钟，够覆盖整库重扫这类长任务。
+const SYNC_SLOW_POLL_MS = 4000
+const SYNC_SLOW_POLL_MAX = 120
+// 同一数据源两次触发的间隔下限：只防误连点，不做业务节流。
+const SYNC_REPEAT_GUARD_MS = 4000
+
+function sleep(ms: number) {
+  return new Promise<void>(resolve => window.setTimeout(resolve, ms))
+}
+
+function isSyncPending(ds: DataSource) {
+  return Boolean(pendingSync.value[ds.id])
+}
+
+function markSyncPending(id: string, on: boolean) {
+  const next = { ...pendingSync.value }
+  if (on) next[id] = true
+  else delete next[id]
+  pendingSync.value = next
+}
+
+function isSyncBusy(ds: DataSource) {
+  return isSyncRunning(ds) || isSyncPending(ds)
+}
+
+// reportSyncResult 等这次触发的同步日志收口，然后给一条带计数的回执。
+// 只读 GET /datasource，不动任何状态；查不到（比如日志被清理）就静默结束，
+// 由卡片上的状态与日志页作为权威来源。
+async function reportSyncResult(dsId: string, logId: string) {
+  const budget = SYNC_FAST_POLL_MAX + SYNC_SLOW_POLL_MAX
+  for (let i = 0; i < budget; i += 1) {
+    await sleep(i < SYNC_FAST_POLL_MAX ? SYNC_FAST_POLL_MS : SYNC_SLOW_POLL_MS)
+    let list: DataSource[] = []
+    try {
+      const res: any = await listDataSources(props.kbId)
+      list = res?.data || res || []
+    } catch {
+      return
+    }
+    const ds = list.find(item => item.id === dsId)
+    const log = ds?.latest_sync_log
+    // 日志还没写进 latest_sync_log（刚好在提交瞬间）：继续等。
+    if (!log) continue
+    // 已经有更新的日志了：说明这次触发被后续任务覆盖/去重，不再追。
+    if (log.id !== logId) {
+      if (log.status !== 'running') return
+      continue
+    }
+    if (log.status === 'running') continue
+    if (log.status === 'failed' || log.status === 'canceled') {
+      MessagePlugin.error(
+        t('datasource.syncDoneFailed', { message: log.error_message || '-' }),
+      )
+      return
+    }
+    MessagePlugin.success(
+      t('datasource.syncDone', {
+        created: log.items_created ?? 0,
+        updated: log.items_updated ?? 0,
+        deleted: log.items_deleted ?? 0,
+        skipped: log.items_skipped ?? 0,
+      }),
+    )
+    return
+  }
+  // 预算用完仍在跑：不谎报完成，指向日志页。
+  MessagePlugin.info(t('datasource.syncStillRunning'))
+}
+
 async function handleSync(ds: DataSource) {
+  // 真在跑 / 刚提交还没落地：明确告知，而不是让 disabled 把点击吃掉
+  // （用户会判定"没反应"，2026-12-28 现场就是这么反馈的）。
+  if (isSyncBusy(ds)) {
+    MessagePlugin.info(t('datasource.syncAlreadyRunning'))
+    return
+  }
+  const last = lastSyncTriggerAt.value[ds.id] || 0
+  if (Date.now() - last < SYNC_REPEAT_GUARD_MS) {
+    MessagePlugin.info(t('datasource.syncJustTriggered'))
+    return
+  }
+  lastSyncTriggerAt.value = { ...lastSyncTriggerAt.value, [ds.id]: Date.now() }
+  markSyncPending(ds.id, true)
   try {
-    await triggerSync(ds.id)
+    const res: any = await triggerSync(ds.id)
+    const logId = String(res?.id || res?.data?.id || '')
     MessagePlugin.success(t('datasource.syncTriggered'))
+    // 最少停留 SYNC_MIN_FEEDBACK_MS：否则 26ms 的同步会让"同步中"完全看不见。
+    await sleep(SYNC_MIN_FEEDBACK_MS)
     // 脱开组件的看护：即使马上关掉设置面板，同步跑完后列表也会自己刷新。
     watchDataSourceSync(props.kbId)
     await loadList(true)
     // 触发接口返回时日志可能还没落库，补一次 3 秒后的复查刷新卡片状态。
     schedulePolling()
+    if (logId) void reportSyncResult(ds.id, logId)
   } catch (e: any) {
+    // 上游已不再用 409 拒绝重复触发，这段保留只为兼容旧后端/旧分支；
+    // 真遇到 409 也要按"正在同步中"解释，而不是报"同步失败"。
+    if (e?.status === 409) {
+      MessagePlugin.warning(t('datasource.syncAlreadyRunning'))
+      return
+    }
     MessagePlugin.error(e?.message || e?.error || t('datasource.syncFailed'))
+  } finally {
+    markSyncPending(ds.id, false)
   }
 }
 
@@ -416,11 +534,10 @@ onBeforeUnmount(stopPolling)
                       </t-dropdown-item>
                       <t-dropdown-item
                         v-if="canManageDataSource"
-                        :disabled="isSyncRunning(ds)"
                         @click="handleSync(ds)"
                       >
-                        <t-icon name="refresh" :class="{ 'ds-icon-spin': isSyncRunning(ds) }" />
-                        {{ isSyncRunning(ds) ? t('datasource.logStatus.running') : t('datasource.syncNow') }}
+                        <t-icon name="refresh" :class="{ 'ds-icon-spin': isSyncBusy(ds) }" />
+                        {{ isSyncBusy(ds) ? t('datasource.logStatus.running') : t('datasource.syncNow') }}
                       </t-dropdown-item>
                       <t-dropdown-item
                         v-if="canManageDataSource && ds.type === 'local_folder'"

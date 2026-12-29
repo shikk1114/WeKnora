@@ -366,7 +366,12 @@ export default {
     deleteSuccess: 'Data source deleted',
     deleteFailed: 'Failed to delete',
     syncNow: 'Sync Now',    syncTriggered: 'Sync task submitted',
+  syncDone: 'Sync finished: {created} created, {updated} updated, {deleted} deleted, {skipped} skipped',
+  syncDoneFailed: 'Sync failed: {message}',
     syncFailed: 'Failed to trigger sync',
+    syncAlreadyRunning: 'A sync is already running; wait for it to finish',
+  syncJustTriggered: 'Sync was just submitted; try again in a moment',
+  syncStillRunning: 'Sync is still running; check progress in Sync logs',
     // [local-folder] rebuild index / retry failed documents
     rebuildAll: 'Rebuild index (re-parse all)',
     rebuildAllConfirmTitle: 'Rebuild index',
