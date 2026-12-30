@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/Tencent/WeKnora/internal/logger"
 )
@@ -54,6 +55,13 @@ func desktopLegacyKeysDir() string {
 	return filepath.Join(cfg, desktopLegacyDirName)
 }
 
+// desktopKeyReadyLogOnce 保证「密钥目录已就绪」只落一行。
+//
+// AES key 与 JWT secret 两处初始化都会调用 resolveDesktopKeyDir，原先每调一次打一行，
+// 装后日志里出现两条一模一样的证据（2026-12-30 B10 验收发现，属噪音不属故障）。
+// 保留「首次调用即记录」的语义：迁移与否、落到哪个目录，第一行就能看到。
+var desktopKeyReadyLogOnce sync.Once
+
 // resolveDesktopKeyDir 决定本次启动用哪个密钥目录，并把旧密钥一次性复制过来。
 //
 // 只用"文件是否存在"判断迁移，不看时间戳：旧位置里留着同名的旧钥匙也不会覆盖新位置，
@@ -79,11 +87,15 @@ func resolveDesktopKeyDir() (string, error) {
 		// 导致重装后查不到任何密钥目录证据（DK-5 验收时的坑）。这里补一行状态，
 		// 只打目录不打内容，避免日志泄露密钥。
 		if len(copied) == 0 {
-			logger.Infof(context.Background(),
-				"Desktop key dir ready: %s (no migration needed, legacy %s kept for rollback)", dir, legacy)
+			desktopKeyReadyLogOnce.Do(func() {
+				logger.Infof(context.Background(),
+					"Desktop key dir ready: %s (no migration needed, legacy %s kept for rollback)", dir, legacy)
+			})
 		}
 	} else {
-		logger.Infof(context.Background(), "Desktop key dir ready: %s", dir)
+		desktopKeyReadyLogOnce.Do(func() {
+			logger.Infof(context.Background(), "Desktop key dir ready: %s", dir)
+		})
 	}
 	return dir, nil
 }

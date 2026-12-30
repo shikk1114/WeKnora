@@ -144,8 +144,25 @@ Write-Host '[3/4] wails build ...'
 # -extldflags=-static：gojieba 是 C++ 代码；去掉 duckdb 后不再有 `-lstdc++ --static`
 # 传递，exe 会动态依赖 libstdc++-6.dll / libgcc_s_seh-1.dll，干净机器双击报
 # “找不到 libstdc++-6.dll”。全静态链接把这些运行时打进 exe（系统 UCRT DLL 仍动态）。
+# 版本号注入（DK-6）：官方脚本走 scripts/get_version.sh ldflags，Windows 这条链一直没注入，
+# 导致安装包不含 VERSION 文件 → handler.Version 默认 "unknown" → About 与 /api/v1/system/info
+# 都显示 unknown（2026-12-30 B10 验收发现）。这里按同一口径（仓库根 VERSION + git 短提交号）
+# 用 -X 注入，不改安装包内容、不引入开发机路径。
+$VersionFile = Join-Path $Root 'VERSION'
+$AppVersion = if (Test-Path $VersionFile) { (Get-Content -LiteralPath $VersionFile -Raw).Trim() } else { '' }
+$AppCommit = ''
+try { $AppCommit = (& git -C $Root rev-parse --short HEAD 2>$null | Select-Object -First 1).Trim() } catch { $AppCommit = '' }
+$LdFlags = '-extldflags=-static'
+if ($AppVersion) {
+    $LdFlags += " -X github.com/Tencent/WeKnora/internal/handler.Version=$AppVersion"
+}
+if ($AppCommit) {
+    $LdFlags += " -X github.com/Tencent/WeKnora/internal/handler.CommitID=$AppCommit"
+}
+Write-Host ("    version: {0} / commit: {1}" -f ($(if ($AppVersion) { $AppVersion } else { '(未注入)' })), ($(if ($AppCommit) { $AppCommit } else { '(未注入)' })))
+
 $WailsArgs = @('build', '-s', '-m', '-nosyncgomod', '-tags', 'desktop sqlite_fts5 noduckdb', '-platform', 'windows/amd64',
-               '-ldflags', '-extldflags=-static')
+               '-ldflags', $LdFlags)
 if (-not $NoInstaller) { $WailsArgs += '-nsis' }
 
 Push-Location "$Root\cmd\desktop"
