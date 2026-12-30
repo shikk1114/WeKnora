@@ -633,6 +633,7 @@ func configureDesktopFileStorage(execPath string) {
 		return
 	}
 	_ = os.Setenv("LOCAL_STORAGE_BASE_DIR", filesPath)
+	logDesktopExportsFootprint(filesPath)
 }
 
 func desktopLocalFilesDir(home string) string {

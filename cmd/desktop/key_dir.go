@@ -74,7 +74,16 @@ func resolveDesktopKeyDir() (string, error) {
 		return "", mkErr
 	}
 	if legacy := desktopLegacyKeysDir(); legacy != "" && filepath.Clean(legacy) != filepath.Clean(dir) {
-		migrateDesktopKeys(dir, legacy)
+		copied := migrateDesktopKeys(dir, legacy)
+		// 迁移路径已有 copied>0 的明细日志；「无需迁移」时原来完全静默，
+		// 导致重装后查不到任何密钥目录证据（DK-5 验收时的坑）。这里补一行状态，
+		// 只打目录不打内容，避免日志泄露密钥。
+		if len(copied) == 0 {
+			logger.Infof(context.Background(),
+				"Desktop key dir ready: %s (no migration needed, legacy %s kept for rollback)", dir, legacy)
+		}
+	} else {
+		logger.Infof(context.Background(), "Desktop key dir ready: %s", dir)
 	}
 	return dir, nil
 }
