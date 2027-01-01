@@ -31,6 +31,10 @@ const emit = defineEmits<{
   (e: 'delete', options?: { deleteSourceFiles: boolean }): void;
   /** 本地目录文档：请求由父级打开删除确认框（弹窗不能挂在行菜单里，否则会被菜单宽度压扁）。 */
   (e: 'request-delete'): void;
+  /** [desktop-reveal] 二开 FG-1：在系统文件管理器中选中源文件。 */
+  (e: 'reveal-source'): void;
+  /** [desktop-reveal] 二开 FG-1：用系统默认程序打开源文件。 */
+  (e: 'open-source'): void;
 }>();
 
 
@@ -55,6 +59,17 @@ const isLocalFolder = computed(() => {
 const openDeleteDialog = () => {
   emit('request-delete');
 };
+
+// [desktop-reveal] 二开 FG-1：只有桌面版（Wails 注入 window.go.main.App）才暴露"跳回磁盘原文"。
+// 浏览器/web 版没有该绑定，菜单保持原样，避免出现点了没反应的入口。
+const desktopRevealAvailable = computed(() => {
+  const app = (window as unknown as { go?: { main?: { App?: Record<string, unknown> } } })
+    ?.go?.main?.App;
+  return (
+    typeof app?.RevealLocalFolderSource === 'function' &&
+    typeof app?.OpenLocalFolderSource === 'function'
+  );
+});
 </script>
 
 <template>
@@ -79,6 +94,18 @@ const openDeleteDialog = () => {
     <t-icon class="icon" name="chart-bar" />
     <span>{{ $t('knowledgeStages.viewTrace') }}</span>
   </div>
+
+  <!-- [desktop-reveal] 二开 FG-1：本地目录文档直接跳回磁盘原文（仅桌面版，浏览器版不显示） -->
+  <template v-if="isLocalFolder && desktopRevealAvailable">
+    <div class="doc-action-menu-item" @click.stop="emit('reveal-source')">
+      <t-icon class="icon" name="folder" />
+      <span>{{ $t('knowledgeBase.revealInFolder') }}</span>
+    </div>
+    <div class="doc-action-menu-item" @click.stop="emit('open-source')">
+      <t-icon class="icon" name="file" />
+      <span>{{ $t('knowledgeBase.openSourceFile') }}</span>
+    </div>
+  </template>
 
   <!-- 重建知识 (in-flight: no popconfirm, just emits) -->
   <div v-if="isParseInFlight" class="doc-action-menu-item" @click.stop="emit('reparse')">

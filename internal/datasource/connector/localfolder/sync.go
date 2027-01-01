@@ -29,6 +29,10 @@ type syncRun struct {
 	// 退避窗口内跳过的文件计数与示例，最终并入跳过原因给日志展示。
 	retryBackoff int
 	retryPaths   []string
+	// 因缺前置模型（VLM/ASR）被拒、正在等模型补齐的文件计数与示例（DT-5）。
+	// 它们既不算失败也不算已入库，需要在同步结果里单独可见。
+	awaitingModel      int
+	awaitingModelPaths []string
 }
 
 func (*Connector) runSync(
@@ -95,12 +99,27 @@ func (r *syncRun) recordBackoff(rel string) {
 	recordPath(&r.retryPaths, rel)
 }
 
+// recordAwaitingModel 记一次"在等前置模型"，用于同步日志里解释
+// "这些图片为什么还没入库"，而不是让用户以为文件被漏掉了。
+func (r *syncRun) recordAwaitingModel(rel string) {
+	r.awaitingModel++
+	recordPath(&r.awaitingModelPaths, rel)
+}
+
+// fileExt 返回小写、不带点的扩展名。游标与 service 两侧都用同一口径，
+// 避免 ".PNG" 与 "png" 比不出来导致待重放永远等不到模型就绪。
+func fileExt(rel string) string {
+	return strings.ToLower(strings.TrimPrefix(filepath.Ext(rel), "."))
+}
+
 // scan 遍历目录，指纹未变则跳过（并告知 service"这一项是健康的"），
 // 变了或新增才登记。
 func (r *syncRun) scan() error {
 	// 用户显式“强制重建”时忽略指纹与失败退避快路径，让范围内每个文件重新
 	// emit 给 service 重解析；Files/FullSyncBaseline 原样保留，删除对账不受影响。
 	forceReparse := datasource.ForceReparseEnabled(r.ctx)
+	// 上一轮已产出、但后台解析失败的路径：本轮要忽略指纹重新登记（DT-1）。
+	retryPaths := datasource.RetryPaths(r.ctx)
 	stats, err := r.cfg.walk(r.ctx, func(f fileEntry) error {
 		if r.seen[f.Rel] {
 			return nil
@@ -121,12 +140,34 @@ func (r *syncRun) scan() error {
 				r.recordBackoff(f.Rel)
 				return nil
 			}
+			if retryPaths[f.Rel] {
+				// 后台解析失败过的文件：清掉指纹，本轮重新产出一遍，让知识记录从
+				// failed 重新排进解析队列。上面的失败退避判断已经拦在最前面，
+				// 坏文件不会因为这里被每轮硬重试。
+				delete(r.cur.Files, f.Rel)
+			}
+			// [local-folder] 二开（DT-5）：因缺前置模型（图片缺 VLM、音频缺 ASR）
+			// 被拒的文件。模型就绪才重投，否则保持"待重放"、不重复发注定被拒的请求。
+			if _, pending := r.cur.PendingReplay[f.Rel]; pending {
+				if datasource.PrerequisiteReady(r.ctx, fileExt(f.Rel)) {
+					// 模型已补齐：忽略指纹重投一次，成功入库后由下方统一清理标记。
+					delete(r.cur.Files, f.Rel)
+				} else {
+					datasource.RecordUnchangedItem(r.h)
+					r.recordAwaitingModel(f.Rel)
+					return nil
+				}
+			}
 			if r.cur.Files[f.Rel] == stamp {
 				datasource.RecordUnchangedItem(r.h)
 				return nil
 			}
 		}
 		if err := r.emit(buildItem(f)); err != nil {
+			if errors.Is(err, datasource.ErrPrerequisiteSkipped) {
+				// 前置模型缺失：不推进指纹、不计失败，只留待重放标记。
+				return r.markPrerequisitePending(f, stamp)
+			}
 			if errors.Is(err, datasource.ErrItemIngestFailed) {
 				// 单个文件解析失败：不推进它的指纹，下一轮按退避时间重试。
 				return r.markFailed(f, stamp)
@@ -136,11 +177,14 @@ func (r *syncRun) scan() error {
 		r.cur.Files[f.Rel] = stamp
 		delete(r.cur.Failed, f.Rel)
 		delete(r.cur.Excluded, f.Rel)
+		delete(r.cur.PendingReplay, f.Rel)
 		return r.mutated()
 	})
 	r.stats = stats
 	r.stats.RetryBackoff = r.retryBackoff
 	r.stats.RetryBackoffPaths = r.retryPaths
+	r.stats.AwaitingModel = r.awaitingModel
+	r.stats.AwaitingModelPaths = r.awaitingModelPaths
 	r.cur.Warnings = scanWarnings(stats)
 	r.cur.SkipReasons = scanSkipReasons(stats)
 	return err
@@ -192,6 +236,7 @@ func scanSkipReasons(stats scanStats) []types.SyncSkipReason {
 	add("unreadable", stats.Unreadable, stats.UnreadablePaths)
 	add("path_too_long", stats.PathTooLong, stats.TooLongPaths)
 	add("retry_backoff", stats.RetryBackoff, stats.RetryBackoffPaths)
+	add("awaiting_model", stats.AwaitingModel, stats.AwaitingModelPaths)
 	return out
 }
 
@@ -226,8 +271,23 @@ func (r *syncRun) markFailed(f fileEntry, stamp string) error {
 	return r.mutated()
 }
 
-func buildItem(f fileEntry) types.FetchedItem {
-	mod := time.Unix(0, f.Mod).UTC()
+// markPrerequisitePending 记录"因缺前置模型被拒"（DT-5）。
+//
+// 与 markFailed 的区别：解析失败要退避、要计入失败；前置模型缺失是纯配置问题，
+// 用户补上 VLM/ASR 后同一份内容立刻就能入库，所以这里既不推进指纹（否则永远
+// 走不到重投），也不写退避（否则模型配好还要白等半小时），只留一条待重放标记。
+// 重投时机由 scan 依据 datasource.PrerequisiteReady 判定。
+func (r *syncRun) markPrerequisitePending(f fileEntry, stamp string) error {
+	if r.cur.PendingReplay[f.Rel] == stamp && r.cur.Files[f.Rel] == "" {
+		// 已经是"待重放 + 未登记指纹"的稳定状态，无需重复落盘。
+		return nil
+	}
+	r.cur.PendingReplay[f.Rel] = stamp
+	delete(r.cur.Files, f.Rel)
+	return r.mutated()
+}
+
+func buildItem(f fileEntry) types.FetchedItem {	mod := time.Unix(0, f.Mod).UTC()
 	return types.FetchedItem{
 		ExternalID:       f.Rel,
 		Title:            f.Name,
@@ -350,6 +410,12 @@ func (r *syncRun) reconcile() error {
 	for p := range r.cur.Failed {
 		if !r.seen[p] && !r.unreadablePath(p) {
 			delete(r.cur.Failed, p)
+		}
+	}
+	// 源文件已经消失的"待重放"记录同理：文件都不在了，模型补齐也没东西可重投。
+	for p := range r.cur.PendingReplay {
+		if !r.seen[p] && !r.unreadablePath(p) {
+			delete(r.cur.PendingReplay, p)
 		}
 	}
 

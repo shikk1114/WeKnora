@@ -6,6 +6,8 @@ import { formatReferenceSnippet } from '@/utils/referenceSources';
 import KnowledgeTagPopover from './KnowledgeTagPopover.vue';
 import DocumentFileIcon from './DocumentFileIcon.vue';
 import DocumentActionMenu from './DocumentActionMenu.vue';
+// [desktop-reveal] 二开 FG-1：本地目录文档"在文件夹中显示 / 打开源文件"。
+import { useDesktopReveal } from '@/composables/useDesktopReveal';
 import LocalFolderDeleteDialog from './LocalFolderDeleteDialog.vue';
 import FolderPickerMenu, { type FolderOption } from './FolderPickerMenu.vue';
 import KnowledgeProcessingTimeline from '@/components/knowledge-processing-timeline.vue';
@@ -85,6 +87,8 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n();
+// [desktop-reveal] 二开 FG-1：桌面版才有的能力，浏览器版自动退化为 no-op。
+const { revealInFolder, openSourceFile } = useDesktopReveal();
 const tagEditorId = ref<string | null>(null);
 const subFolderCards = computed(() => props.subFolders || []);
 const cardSummaries = computed(() => new Map(props.items.map(item => [item.id, formatReferenceSnippet(item.description)])));
@@ -462,6 +466,8 @@ const handleAction = (action: 'download' | 'edit' | 'view-trace' | 'reparse' | '
                   @batch-manage="handleAction('batch-manage', item)"
                   @delete="(opts?: { deleteSourceFiles: boolean }) => handleAction('delete', item, opts)"
                   @request-delete="openLocalDelete(item)"
+                  @reveal-source="item.isMore = false; revealInFolder(item)"
+                  @open-source="item.isMore = false; openSourceFile(item)"
                 />
               </div>
 

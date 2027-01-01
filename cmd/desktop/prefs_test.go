@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 
 	"github.com/Tencent/WeKnora/internal/handler"
@@ -26,6 +27,20 @@ func TestDesktopSigningKeyKeepsExistingAESHMAC(t *testing.T) {
 	require.GreaterOrEqual(t, len(os.Getenv("JWT_SECRET")), 32)
 }
 
+// LoadUploadTransport 决定前端把 multipart 发到哪个 host：默认 direct（直连
+// 内嵌端口，正文完整），只有显式写成 proxy 才回到会被 WebView2 丢掉 body 的
+// 旧路径（B8/UP-1）。未知取值一律按 direct 处理——配置写错不该静默退回坏路径。
+func TestLoadUploadTransportDefaultsToDirect(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	require.Equal(t, "direct", LoadUploadTransport())
+
+	require.NoError(t, saveDesktopPrefs(desktopPrefs{UploadTransport: "  PROXY  "}))
+	require.Equal(t, "proxy", LoadUploadTransport())
+
+	require.NoError(t, saveDesktopPrefs(desktopPrefs{UploadTransport: "whatever"}))
+	require.Equal(t, "direct", LoadUploadTransport())
+}
+
 func TestDesktopLocalFilesDir(t *testing.T) {
 	require.Equal(t, filepath.Join("/Users/dev", ".weknora", "data", "files"), desktopLocalFilesDir("/Users/dev"))
 }
@@ -34,12 +49,20 @@ func TestUseDesktopFilesDirReplacesDockerDefault(t *testing.T) {
 	require.True(t, useDesktopFilesDir(""))
 	require.True(t, useDesktopFilesDir("/data/files"))
 	require.True(t, useDesktopFilesDir("./data/files"))
-	require.False(t, useDesktopFilesDir("/Users/dev/custom-files"))
+	// [windows] 二开：相对路径一律接管（由桌面版改写为 ~/.weknora/data/files）。
+	require.True(t, useDesktopFilesDir(filepath.Join("custom", "files")))
+	// 绝对路径视为用户显式选择，保持不动；用 TempDir 构造平台无关的绝对路径，
+	// 避免写死 "/Users/dev/..." 这类在 Windows 上不被 IsAbs 认可的 Unix 路径。
+	require.False(t, useDesktopFilesDir(t.TempDir()))
 }
 
 func TestConfigureDesktopFileStorageUsesHomeWeKnora(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	// [windows] 二开：Windows 下 os.UserHomeDir() 读的是 USERPROFILE，不读 HOME，
+	// 只设 HOME 会让测试落到真实用户目录（C:\Users\<name>\.weknora），既断言失败
+	// 又会污染本机数据目录。两个变量一起设，跨平台一致。
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("LOCAL_STORAGE_BASE_DIR", "/data/files")
 	configureDesktopFileStorage("")
 	require.Equal(t, filepath.Join(home, ".weknora", "data", "files"), os.Getenv("LOCAL_STORAGE_BASE_DIR"))
@@ -56,6 +79,11 @@ func TestLegacyDesktopFilesDirFollowsTheOldResolution(t *testing.T) {
 }
 
 func TestConfigureDesktopFileStorageMigratesFromTheBundleDir(t *testing.T) {
+	// [windows] 二开：本用例验证 macOS .app bundle 里旧目录的迁移，依赖
+	// defaultMacAppSupportDir 解析 .app 结构；Windows 无此形态，跳过。
+	if runtime.GOOS == "windows" {
+		t.Skip("legacy bundle-dir migration is macOS-specific")
+	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("LOCAL_STORAGE_BASE_DIR", "custom/files")
@@ -103,7 +131,10 @@ func TestSaveApprovalModeRoundTrips(t *testing.T) {
 
 func TestProjectDirsRoundTrip(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	dirs := []string{"/Users/dev/My Project", "/Users/dev/other"}
+	// [windows] 二开：SaveProjectDirs 用 filepath.IsAbs 校验，写死 "/Users/dev/..."
+	// 在 Windows 上视为相对路径而被拒。用 TempDir 子目录构造平台无关的绝对路径。
+	base := t.TempDir()
+	dirs := []string{filepath.Join(base, "My Project"), filepath.Join(base, "other")}
 	require.NoError(t, SaveProjectDirs(dirs))
 	require.Equal(t, dirs, LoadProjectDirs())
 }

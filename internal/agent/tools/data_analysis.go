@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -91,6 +90,11 @@ type TableLoader struct {
 	// after startup, causing GetFile to look in the wrong directory (#1040).
 	localBaseDir    string
 	storageResolver interfaces.StorageBackendResolver
+	// dialect 收敛所有与数据库方言相关的行为：文件导入、表结构读取、
+	// 以及 compileTableQuery 需要的 SQL 片段。
+	// 由实际 *sql.DB 的驱动类型在构造时探测，因此把连接换成 DuckDB 即自动
+	// 恢复官方实现，调用方代码一行都不用改（可回退，见 table_dialect.go）。
+	dialect tableDialect
 }
 
 // NewTableLoader creates a private namespace for one Agent, QA or ingestion run.
@@ -118,6 +122,7 @@ func NewTableLoader(
 	if len(storageResolvers) > 0 {
 		loader.storageResolver = storageResolvers[0]
 	}
+	loader.dialect = detectTableDialect(db)
 	return loader
 }
 
@@ -196,27 +201,11 @@ func (t *TableLoader) loadFromCSV(ctx context.Context, filename string, tableNam
 		filename, tableName, t.sessionID)
 
 	if !t.loadedTables[tableName] {
-		csvPath, cleanup, err := prepareCSVForDuckDB(ctx, filename)
-		if err != nil {
-			return nil, fmt.Errorf("failed to prepare CSV for DuckDB: %w", err)
-		}
-		defer cleanup()
 		// Keep cleanup tracking even if CREATE fails; only successful creation
 		// makes the table reusable by a later call.
 		t.recordCreatedTable(tableName)
-		// Create table from CSV using DuckDB's read_csv_auto function
-		// with explicit header detection and VARCHAR coercion to align with
-		// Excel loading behavior.
-		// Table will be created in the session schema
-		createTableSQL := fmt.Sprintf(
-			"CREATE TABLE \"%s\" AS SELECT * FROM read_csv_auto('%s', header=true, all_varchar=true)",
-			tableName, sqlSingleQuoteEscape(csvPath),
-		)
-
-		_, err = t.db.ExecContext(ctx, createTableSQL)
-		if err != nil {
-			logger.Errorf(ctx, "[TableLoader] Failed to create table from CSV: %v", err)
-			return nil, fmt.Errorf("failed to create table from CSV: %w", err)
+		if err := t.dialect.LoadCSV(ctx, t.db, filename, tableName); err != nil {
+			return nil, err
 		}
 		t.markTableLoaded(tableName)
 
@@ -257,69 +246,15 @@ func (t *TableLoader) loadFromExcel(ctx context.Context, filename string, tableN
 		filename, tableName, t.sessionID)
 
 	if !t.loadedTables[tableName] {
-		if hasLegacyXLSContainer(filename) {
-			prepared, cleanup, err := prepareExcelForDuckDB(filename)
-			if err != nil {
-				logger.Warnf(ctx,
-					"[TableLoader] Could not convert legacy binary .xls workbook '%s' (session=%s): %v",
-					filename, t.sessionID, err,
-				)
-				return nil, errLegacyBinaryXLS
-			}
-			defer cleanup()
-			filename = prepared
-		}
-
 		t.recordCreatedTable(tableName)
-		sheetNames, enumErr := t.listExcelSheets(ctx, filename)
-		if enumErr != nil {
-			return nil, fmt.Errorf("failed to enumerate Excel worksheets: %w", enumErr)
-		}
-		if len(sheetNames) > 0 && strings.EqualFold(filepath.Ext(filename), ".xlsx") {
-			filtered, err := filterEmptyExcelSheets(ctx, filename, sheetNames)
-			switch {
-			case err != nil && ctx.Err() != nil:
-				return nil, fmt.Errorf("inspect Excel worksheets: %w", err)
-			case err != nil:
-				// The preflight is best-effort: keep loading every sheet as before.
-				logger.Warnf(ctx,
-					"[TableLoader] Could not inspect worksheets of '%s' (session=%s): %v. Keeping all sheets.",
-					filename, t.sessionID, err,
-				)
-			case len(filtered) == 0:
-				return nil, fmt.Errorf("excel workbook contains no non-empty worksheets")
-			default:
-				sheetNames = filtered
-			}
-		}
-
-		var sheetRanges map[string]string
-		if len(sheetNames) > 0 {
-			detected, err := detectExcelSheetRanges(ctx, filename, sheetNames)
-			switch {
-			case err != nil && ctx.Err() != nil:
-				return nil, fmt.Errorf("inspect Excel headers: %w", err)
-			case err != nil:
-				logger.Warnf(ctx,
-					"[TableLoader] Could not inspect headers of '%s' (session=%s): %v. Using default range.",
-					filename, t.sessionID, err,
-				)
-			default:
-				sheetRanges = detected
-			}
-		}
-
-		createTableSQL := buildExcelCreateTableSQLWithRanges(tableName, filename, sheetNames, sheetRanges)
-
-		if _, err := t.db.ExecContext(ctx, createTableSQL); err != nil {
-			logger.Errorf(ctx, "[TableLoader] Failed to create table from Excel (sheets=%v): %v", sheetNames, err)
-			return nil, fmt.Errorf("failed to create table from Excel file (sheets=%v): %w", sheetNames, err)
+		if err := t.dialect.LoadExcel(ctx, t.db, filename, tableName); err != nil {
+			return nil, err
 		}
 		t.markTableLoaded(tableName)
 
 		logger.Infof(ctx,
-			"[TableLoader] Successfully created table '%s' from Excel file in session %s (sheets=%v)",
-			tableName, t.sessionID, sheetNames,
+			"[TableLoader] Successfully created table '%s' from Excel file in session %s",
+			tableName, t.sessionID,
 		)
 	}
 
@@ -329,60 +264,11 @@ func (t *TableLoader) loadFromExcel(ctx context.Context, filename string, tableN
 
 // listExcelSheets preserves workbook order and recovers from unavailable or
 // empty spatial metadata by reading sheet names from the OOXML container.
-func (t *TableLoader) listExcelSheets(ctx context.Context, filename string) ([]string, error) {
-	names, metaErr := t.listExcelSheetsFromSpatial(ctx, filename)
-	if metaErr == nil && len(names) > 0 {
-		return names, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if metaErr == nil {
-		metaErr = fmt.Errorf("spatial metadata contains no worksheets")
-	}
-	names, err := listExcelSheetsFromWorkbook(ctx, filename)
-	if err != nil {
-		return nil, fmt.Errorf("spatial metadata: %v; workbook metadata: %w", metaErr, err)
-	}
-	logger.Warnf(ctx,
-		"[TableLoader] Using workbook metadata for '%s' after spatial enumeration failed: %v",
-		filename, metaErr,
-	)
-	return names, nil
-}
-
-// listExcelSheetsFromSpatial queries DuckDB's spatial st_read_meta function.
 //
-// st_read_meta returns a single row whose `layers` column is a LIST of
-// STRUCTs (one per layer / sheet). We UNNEST that list and project the
-// struct's `name` field to get a flat list of sheet names.
-func (t *TableLoader) listExcelSheetsFromSpatial(ctx context.Context, filename string) ([]string, error) {
-	metaSQL := fmt.Sprintf(
-		"SELECT UNNEST(layers).name FROM st_read_meta('%s')",
-		sqlSingleQuoteEscape(filename),
-	)
-
-	rows, err := t.db.QueryContext(ctx, metaSQL)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query sheet metadata: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	var names []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, fmt.Errorf("failed to scan sheet name: %w", err)
-		}
-		if strings.TrimSpace(name) == "" {
-			continue
-		}
-		names = append(names, name)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("error iterating sheet metadata rows: %w", err)
-	}
-	return names, nil
+// 具体枚举策略见 table_dialect_duckdb.go（spatial 优先、workbook.xml 兜底）。
+// 本方法只保留给既有测试与同包调用，实现已下沉到方言层。
+func (t *TableLoader) listExcelSheets(ctx context.Context, filename string) ([]string, error) {
+	return listExcelSheetsWithDB(ctx, t.db, filename)
 }
 
 // buildExcelCreateTableSQL assembles the CREATE TABLE statement used by
@@ -515,7 +401,7 @@ func (t *TableLoader) materializeKnowledgeFile(
 ) (string, func(), error) {
 	noop := func() {}
 
-	reader, err := t.resolveFileServiceForKnowledge(ctx, knowledge).GetFile(ctx, knowledge.FilePath)
+	reader, err := t.fileServiceForKnowledgePath(ctx, knowledge).GetFile(ctx, knowledge.FilePath)
 	if err != nil {
 		return "", noop, fmt.Errorf("failed to open file for knowledge '%s': %w", knowledge.ID, err)
 	}
@@ -586,51 +472,10 @@ func (r materializationReader) Read(p []byte) (int, error) {
 func (t *TableLoader) loadFromTable(ctx context.Context, tableName string) (*TableSchema, error) {
 	logger.Infof(ctx, "[TableLoader] Getting schema for table '%s' in session %s", tableName, t.sessionID)
 
-	// Query to get column information using PRAGMA table_info or DESCRIBE
-	schemaSQL := fmt.Sprintf("DESCRIBE \"%s\"", tableName)
-
-	rows, err := t.db.QueryContext(ctx, schemaSQL)
+	columns, rowCount, err := t.dialect.Describe(ctx, t.db, tableName)
 	if err != nil {
-		logger.Errorf(ctx, "[TableLoader] Failed to get table schema: %v", err)
-		return nil, fmt.Errorf("failed to get table schema: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	// Parse column information
-	columns := make([]ColumnInfo, 0)
-	for rows.Next() {
-		var colName, colType, nullable string
-		var extra1, extra2, extra3 interface{} // DuckDB DESCRIBE may return additional columns
-
-		// Try to scan with different column counts
-		err := rows.Scan(&colName, &colType, &nullable, &extra1, &extra2, &extra3)
-		if err != nil {
-			// Try with fewer columns
-			err = rows.Scan(&colName, &colType, &nullable)
-			if err != nil {
-				logger.Errorf(ctx, "[TableLoader] Failed to scan column info: %v", err)
-				return nil, fmt.Errorf("failed to scan column info: %w", err)
-			}
-		}
-
-		columns = append(columns, ColumnInfo{
-			Name:     colName,
-			Type:     colType,
-			Nullable: nullable,
-		})
-	}
-
-	if err := rows.Err(); err != nil {
-		logger.Errorf(ctx, "[TableLoader] Error iterating schema rows: %v", err)
-		return nil, fmt.Errorf("error iterating schema rows: %w", err)
-	}
-
-	// Get row count
-	countSQL := fmt.Sprintf("SELECT COUNT(*) FROM \"%s\"", tableName)
-	var rowCount int64
-	if err := t.db.QueryRowContext(ctx, countSQL).Scan(&rowCount); err != nil {
-		logger.Errorf(ctx, "[TableLoader] Failed to get row count: %v", err)
-		return nil, fmt.Errorf("failed to get row count: %w", err)
+		logger.Errorf(ctx, "[TableLoader] Failed to describe table '%s': %v", tableName, err)
+		return nil, err
 	}
 
 	schema := &TableSchema{
@@ -669,6 +514,26 @@ func (t *TableSchema) Description() string {
 	}
 
 	return builder.String()
+}
+
+// fileServiceForKnowledgePath picks the FileService that can actually read the
+// knowledge's FilePath.
+//
+// [local-folder] 二开：localfolder://<ds>/<rel> 是"用户自己目录里的只读引用"，
+// 不是任何存储后端里的对象。若交给按后端解析的服务去读，本地后端会把它拼成
+// "<baseDir>\localfolder:\<ds>\报表.xlsx"，DuckDB 打开时报
+// "IO Error: No files found that match the pattern" / "filename syntax is incorrect"，
+// 表现为 xlsx/csv 数据源在"数据分析"里完全不可用。这里必须先短路到只读的
+// LocalFolderFileService，再谈后端解析。
+func (t *TableLoader) fileServiceForKnowledgePath(
+	ctx context.Context, knowledge *types.Knowledge,
+) interfaces.FileService {
+	if knowledge != nil && filesvc.IsLocalFolderPath(knowledge.FilePath) {
+		logger.Infof(ctx, "[TableLoader][storage] local-folder reference, using read-only service: "+
+			"session_id=%s knowledge_id=%s", t.sessionID, knowledge.ID)
+		return filesvc.NewLocalFolderFileService()
+	}
+	return t.resolveFileServiceForKnowledge(ctx, knowledge)
 }
 
 // resolveFileServiceForKnowledge resolves a provider-specific FileService based on the knowledge file path.

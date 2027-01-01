@@ -19,11 +19,17 @@ export function GetDesktopHTTPPortSetting():Promise<number>;
 
 export function GetDesktopListenPublicActive():Promise<boolean>;
 
+export function GetDesktopUploadTransport():Promise<string>;
+
 export function GetProjectDirs():Promise<Array<string>>;
+
+export function OpenLocalFolderSource(arg1:string,arg2:string):Promise<string>;
 
 export function PickProjectDir():Promise<string>;
 
 export function RemoveProjectDir(arg1:string):Promise<void>;
+
+export function RevealLocalFolderSource(arg1:string,arg2:string):Promise<string>;
 
 export function SetApprovalMode(arg1:string):Promise<void>;
 

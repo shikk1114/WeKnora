@@ -165,7 +165,10 @@ const handleActionSelect = (data: { value: string }) => {
 }
 
 const notifyFilterResult = (result: ReturnType<typeof filterUploadFiles>, emptyAllSkippedKey: string) => {
-  const { validFiles, skippedCount, videoFilteredCount } = result
+  const { validFiles, skippedCount, videoFilteredCount, emptyFileCount } = result
+  if (emptyFileCount > 0) {
+    MessagePlugin.warning(t('knowledgeBase.filesEmptySkipped', { count: emptyFileCount }))
+  }
   if (validFiles.length === 0) {
     if (skippedCount > 0) {
       MessagePlugin.warning(t(emptyAllSkippedKey))

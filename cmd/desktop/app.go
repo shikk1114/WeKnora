@@ -66,6 +66,14 @@ func (a *App) GetDesktopHTTPBindPublicSetting() bool {
 	return LoadDesktopHTTPBindPublic()
 }
 
+// GetDesktopUploadTransport tells the SPA whether multipart uploads go straight
+// to the loopback port ("direct", default) or through the asset server
+// ("proxy"). main.go also injects this at OnDomReady; the binding is the
+// fallback for a webview where that injection did not land.
+func (a *App) GetDesktopUploadTransport() string {
+	return LoadUploadTransport()
+}
+
 // SetDesktopHTTPBindPublicSetting saves LAN/public listen preference. Restart the app for it to take effect.
 func (a *App) SetDesktopHTTPBindPublicSetting(v bool) error {
 	return SaveDesktopHTTPBindPublicPreference(v)

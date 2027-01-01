@@ -2140,11 +2140,35 @@ func NewDuckDB() (*sql.DB, error) {
 	// never touch the analytics engine.
 	if strings.EqualFold(os.Getenv("WEKNORA_DISABLE_DUCKDB"), "true") ||
 		os.Getenv("WEKNORA_DISABLE_DUCKDB") == "1" {
-		logger.Infof(context.Background(), "[DuckDB] Disabled by WEKNORA_DISABLE_DUCKDB, using in-memory sqlite placeholder")
-		return sql.Open("sqlite3", ":memory:")
+		logger.Infof(context.Background(),
+			"[DuckDB] Disabled by WEKNORA_DISABLE_DUCKDB, using in-memory sqlite engine for table analytics")
+		return openSQLiteAnalyticsDB()
 	}
 	// 合并官方 3d8a81428：扩展安装等待增加 30s 上限，具体打开逻辑在 openDuckDB。
 	return openDuckDB(":memory:", duckDBExtensionSetupWait)
+}
+
+// openSQLiteAnalyticsDB 返回表格分析用的 sqlite 引擎连接（DuckDB 的替代实现）。
+//
+// 与直接 sql.Open("sqlite3", ":memory:") 的差别有两处，缺一不可：
+//   - DSN 用命名内存库 + cache=shared：连接池开新连接时看到的仍是同一个库，
+//     否则每条连接各自一份空库，建完表立刻 "no such table"；
+//   - SetMaxOpenConns(1)：写入串行化，避免共享内存库上的 SQLITE_BUSY。
+//
+// 单连接的代价是调用方不能在 rows 未关闭时再发查询，否则会互相等待。
+func openSQLiteAnalyticsDB() (*sql.DB, error) {
+	dsn := fmt.Sprintf("file:weknora_analytics_%d?mode=memory&cache=shared", time.Now().UnixNano())
+	sqlDB, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open in-memory sqlite analytics engine: %w", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetMaxIdleConns(1)
+	if err := sqlDB.Ping(); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("failed to ping in-memory sqlite analytics engine: %w", err)
+	}
+	return sqlDB, nil
 }
 
 func openDuckDB(dsn string, setupWait time.Duration) (*sql.DB, error) {

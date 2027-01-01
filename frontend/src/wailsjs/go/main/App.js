@@ -38,8 +38,16 @@ export function GetDesktopListenPublicActive() {
   return window['go']['main']['App']['GetDesktopListenPublicActive']();
 }
 
+export function GetDesktopUploadTransport() {
+  return window['go']['main']['App']['GetDesktopUploadTransport']();
+}
+
 export function GetProjectDirs() {
   return window['go']['main']['App']['GetProjectDirs']();
+}
+
+export function OpenLocalFolderSource(arg1, arg2) {
+  return window['go']['main']['App']['OpenLocalFolderSource'](arg1, arg2);
 }
 
 export function PickProjectDir() {
@@ -48,6 +56,10 @@ export function PickProjectDir() {
 
 export function RemoveProjectDir(arg1) {
   return window['go']['main']['App']['RemoveProjectDir'](arg1);
+}
+
+export function RevealLocalFolderSource(arg1, arg2) {
+  return window['go']['main']['App']['RevealLocalFolderSource'](arg1, arg2);
 }
 
 export function SetApprovalMode(arg1) {

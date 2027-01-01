@@ -14,10 +14,22 @@ type tableQueryPlan struct {
 	limit     int
 }
 
-// Compile only the operations in TableQuery. DuckDB sees positional source
+// compileTableQuery 保持官方签名与官方输出：按 DuckDB 方言生成。
+//
+// 引入第二种引擎后，SQL 里与方言相关的部分（表别名列列表、contains、
+// starts_with、date_trunc、DECIMAL 转换、rowid）不再写死，改由 tableDialect
+// 提供。本函数固定使用 duckdbDialect，因此生成的 SQL 文本与官方逐字节一致，
+// 既有断言仍然成立；sqlite 侧走 compileTableQueryWith。
+func compileTableQuery(schema *TableSchema, q TableQuery) (*tableQueryPlan, error) {
+	return compileTableQueryWith(schema, q, duckdbDialect{})
+}
+
+// Compile only the operations in TableQuery. The engine sees positional source
 // aliases (c0, c1, ...), never spreadsheet headers or model-supplied labels.
 // Labels are attached to the result in Go. Filter values are parameters.
-func compileTableQuery(schema *TableSchema, q TableQuery) (*tableQueryPlan, error) {
+func compileTableQueryWith(
+	schema *TableSchema, q TableQuery, d tableDialect,
+) (*tableQueryPlan, error) {
 	if len(q.Where) > 20 || len(q.Fields) > 50 || len(q.GroupBy) > 3 || len(q.Aggregates) > 10 || len(q.OrderBy) > 3 {
 		return nil, errors.New("at most 20 filters, 50 fields, 3 groups, 10 aggregates and 3 ordering fields")
 	}
@@ -36,7 +48,7 @@ func compileTableQuery(schema *TableSchema, q TableQuery) (*tableQueryPlan, erro
 		aliases[i] = "c" + strconv.Itoa(i)
 		fields[col.Name] = "src." + aliases[i]
 	}
-	projection, err := q.project(schema, fields)
+	projection, err := q.project(schema, fields, d)
 	if err != nil {
 		return nil, err
 	}
@@ -47,7 +59,7 @@ func compileTableQuery(schema *TableSchema, q TableQuery) (*tableQueryPlan, erro
 		if err != nil {
 			return nil, err
 		}
-		expr, err := f.predicate(col)
+		expr, err := f.predicate(col, d)
 		if err != nil {
 			return nil, err
 		}
@@ -56,16 +68,16 @@ func compileTableQuery(schema *TableSchema, q TableQuery) (*tableQueryPlan, erro
 			plan.args = append(plan.args, *f.Value)
 		}
 	}
-	orders, err := projection.order(q.OrderBy)
+	orders, err := projection.order(q.OrderBy, d)
 	if err != nil {
 		return nil, err
 	}
 
 	var sql strings.Builder
-	fmt.Fprintf(&sql, `SELECT %s FROM "%s" AS src(%s)`,
+	fmt.Fprintf(&sql, `SELECT %s FROM %s`,
 		strings.Join(projection.expressions, ", "),
-		strings.ReplaceAll(schema.TableName, `"`, `""`),
-		strings.Join(aliases, ", "))
+		d.SourceClause(schema.TableName, schema.Columns, aliases),
+	)
 	if len(conditions) > 0 {
 		sql.WriteString(" WHERE " + strings.Join(conditions, " AND "))
 	}
@@ -102,7 +114,9 @@ type tableProjection struct {
 	args        []any
 }
 
-func (q TableQuery) project(schema *TableSchema, fields tableColumns) (*tableProjection, error) {
+func (q TableQuery) project(
+	schema *TableSchema, fields tableColumns, d tableDialect,
+) (*tableProjection, error) {
 	p := &tableProjection{positions: make(map[string]int)}
 	add := func(label, expression string) error {
 		if strings.TrimSpace(label) == "" || p.positions[label] != 0 {
@@ -140,8 +154,11 @@ func (q TableQuery) project(schema *TableSchema, fields tableColumns) (*tablePro
 		switch g.Bucket {
 		case "":
 		case "day", "week", "month", "year":
-			p.args = append(p.args, g.Bucket)
-			col = "strftime(date_trunc(?, CAST(" + col + " AS TIMESTAMP)), '%Y-%m-%d')"
+			bucketExpr, usesArg := d.DateBucket(col, g.Bucket)
+			if usesArg {
+				p.args = append(p.args, g.Bucket)
+			}
+			col = bucketExpr
 		default:
 			return nil, errors.New("bucket must be day, week, month or year")
 		}
@@ -162,7 +179,7 @@ func (q TableQuery) project(schema *TableSchema, fields tableColumns) (*tablePro
 				return nil, err
 			}
 		}
-		expression, err := a.expression(col)
+		expression, err := a.expression(col, d)
 		if err != nil {
 			return nil, err
 		}
@@ -180,7 +197,7 @@ func (q TableQuery) project(schema *TableSchema, fields tableColumns) (*tablePro
 	return p, nil
 }
 
-func (p *tableProjection) order(requested []TableOrder) ([]string, error) {
+func (p *tableProjection) order(requested []TableOrder, d tableDialect) ([]string, error) {
 	var orders []string
 	for _, order := range requested {
 		pos := p.positions[order.Field]
@@ -189,7 +206,7 @@ func (p *tableProjection) order(requested []TableOrder) ([]string, error) {
 		}
 		expr := strconv.Itoa(pos)
 		if order.Numeric && (!p.grouped || pos <= len(p.groups)) {
-			expr = tableNumber(p.expressions[pos-1])
+			expr = tableNumberWith(p.expressions[pos-1], d)
 		}
 		switch order.Dir {
 		case "", "asc":
@@ -204,7 +221,7 @@ func (p *tableProjection) order(requested []TableOrder) ([]string, error) {
 	// Break ties consistently across pages. Group keys uniquely identify
 	// each group. Detail rows use their position in the loaded snapshot.
 	if !p.grouped {
-		orders = append(orders, "src.rowid")
+		orders = append(orders, d.OrderRowID())
 	} else {
 		orders = append(orders, p.groups...)
 	}
@@ -214,32 +231,36 @@ func (p *tableProjection) order(requested []TableOrder) ([]string, error) {
 // CSV and Excel are loaded as VARCHAR. Invalid non-empty cells should fail
 // the query, rather than silently disappearing from totals.
 func tableNumber(expr string) string {
-	return "CAST(NULLIF(trim(" + expr + "), '') AS DECIMAL(38,10))"
+	return tableNumberWith(expr, duckdbDialect{})
 }
 
-func (a TableAggregate) expression(col string) (string, error) {
+func tableNumberWith(expr string, d tableDialect) string {
+	return d.NumberCast(expr)
+}
+
+func (a TableAggregate) expression(col string, d tableDialect) (string, error) {
 	switch a.Fn {
 	case "count":
 		return "count(" + col + ")", nil
 	case "count_distinct":
 		return "count(DISTINCT " + col + ")", nil
 	case "sum":
-		return "sum(" + tableNumber(col) + ")", nil
+		return "sum(" + tableNumberWith(col, d) + ")", nil
 	case "avg":
-		return "avg(" + tableNumber(col) + ")", nil
+		return "avg(" + tableNumberWith(col, d) + ")", nil
 	case "min":
-		return "min(" + tableNumber(col) + ")", nil
+		return "min(" + tableNumberWith(col, d) + ")", nil
 	case "max":
-		return "max(" + tableNumber(col) + ")", nil
+		return "max(" + tableNumberWith(col, d) + ")", nil
 	case "share_pct":
-		sum := "sum(" + tableNumber(col) + ")"
+		sum := "sum(" + tableNumberWith(col, d) + ")"
 		return "round(100.0 * " + sum + " / nullif(sum(" + sum + ") OVER (), 0), 2)", nil
 	default:
 		return "", errors.New("unsupported aggregate function")
 	}
 }
 
-func (f TableFilter) predicate(col string) (string, error) {
+func (f TableFilter) predicate(col string, d tableDialect) (string, error) {
 	if f.Op == "is_null" || f.Op == "not_null" {
 		if f.Value != nil || f.Numeric {
 			return "", errors.New("null checks take neither value nor numeric")
@@ -257,9 +278,9 @@ func (f TableFilter) predicate(col string) (string, error) {
 			return "", errors.New("text matching cannot use numeric comparison")
 		}
 		if f.Op == "contains" {
-			return "contains(" + col + ", ?)", nil
+			return d.Contains(col, "?"), nil
 		}
-		return "starts_with(" + col + ", ?)", nil
+		return d.StartsWith(col, "?"), nil
 	}
 	op, ok := map[string]string{
 		"eq": "=", "ne": "<>", "gt": ">", "gte": ">=", "lt": "<", "lte": "<=",
@@ -268,7 +289,7 @@ func (f TableFilter) predicate(col string) (string, error) {
 		return "", errors.New("unsupported comparison operator")
 	}
 	if f.Numeric {
-		return tableNumber(col) + " " + op + " CAST(? AS DECIMAL(38,10))", nil
+		return tableNumberWith(col, d) + " " + op + " " + d.NumberCastParam(), nil
 	}
 	return col + " " + op + " ?", nil
 }

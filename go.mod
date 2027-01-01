@@ -365,3 +365,10 @@ replace go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelg
 // The anydoc Go bindings are not published yet (firecrawl/anydoc#30 is still
 // open), so they are vendored. Drop this replace once upstream tags go/vX.Y.Z.
 replace github.com/firecrawl/anydoc/go => ./third_party/anydoc-go
+
+// WeKnora local patch: go-webview2 的 Focus() 在 WebView2 返回 E_INVALIDARG(87)
+// 时会走 errorCallback 里的 os.Exit(1)，使桌面端在窗口重新激活（例如关闭系统
+// 文件选择框、Alt+Tab 切回）时直接退出且不留任何崩溃痕迹。
+// third_party/go-webview2 中改为记录限流日志并跳过焦点移交，其余错误路径不变。
+// 上游 go-webview2 v1.0.23 与 wails v2.17.5 仍未修复；上游修复后删除本行即可回退。
+replace github.com/wailsapp/go-webview2 => ./third_party/go-webview2

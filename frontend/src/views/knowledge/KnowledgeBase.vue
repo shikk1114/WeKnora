@@ -2003,9 +2003,16 @@ const handleUploadConfirmResult = async (result: UploadConfirmResult) => {
   }
 };
 
-const openUploadConfirmDialog = async (files: File[], urls: string[] = []) => {
+const openUploadConfirmDialog = async (pickedFiles: File[], urls: string[] = []) => {
   const target = kbId.value;
   if (!target || kbInfo.value?.id !== target || uploadConfirmStore.visible) return;
+  // 0 字节文件解析不出任何正文，后端（B8/UP-2）也会直接拒收；这里统一摘掉并提示。
+  // 放在这里而不是各入口，是为了同时覆盖"拖放"和"弹窗内再选文件"两条路径；
+  // 下拉选择入口已经在 filterUploadFiles 里拦过一次。
+  const files = pickedFiles.filter(file => file.size > 0);
+  if (files.length !== pickedFiles.length) {
+    MessagePlugin.warning(t('knowledgeBase.filesEmptySkipped', { count: pickedFiles.length - files.length }));
+  }
   if (files.length === 0 && urls.length === 0) return;
   const request = ++documentDialogRequest;
   try {

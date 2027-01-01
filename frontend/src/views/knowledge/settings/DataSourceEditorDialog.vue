@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onBeforeUnmount, h } from 'vue'
 import { MessagePlugin, DialogPlugin } from 'tdesign-vue-next'
 import { useI18n } from 'vue-i18n'
 import {
@@ -1824,6 +1824,120 @@ async function commitCredentialsIfNeeded(dsId: string): Promise<boolean> {
   }
 }
 
+// [local-folder] 二开：过滤规则影响面预览改成结构化列表——按目录分组、文件名单行省略、列表区可滚动。
+// 原先把 16+ 条完整路径用「、」拼成一段塞进弹窗正文，长路径折行后几乎读不出哪一篇是哪一篇；
+// 这里只换展示层，判定逻辑（excluded 计数>0 才拦、取消则不保存）完全不变，官方若改了预览口径可整段弃用。
+function renderFilterImpactBody(count: number, items: Array<{ path?: string; reason?: string }>) {
+  const chipStyle =
+    'display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:11px;font-size:12px;white-space:nowrap;background:var(--td-bg-color-component,#f3f3f3);color:var(--td-text-color-secondary,#666)'
+  const chip = (text: string) => h('span', { style: chipStyle }, text)
+
+  // 同一目录下的文件归成一组：目录名只出现一次，组内只列文件名，长度立刻降下来。
+  const groups = new Map<string, string[]>()
+  for (const item of items) {
+    const full = String(item?.path || '').trim()
+    if (!full) continue
+    const normalized = full.replace(/\\/g, '/')
+    const cut = normalized.lastIndexOf('/')
+    const dir = cut > 0 ? normalized.slice(0, cut) : ''
+    const name = cut > 0 ? normalized.slice(cut + 1) : normalized
+    const bucket = groups.get(dir)
+    if (bucket) bucket.push(name)
+    else groups.set(dir, [name])
+  }
+
+  // 所有目录的共同前缀只显示一次（这批文档都在【产品功能需求】/业务管理/ 下），
+  // 否则每个分组头都要重复一长串路径，等于没解决问题。
+  const dirs = [...groups.keys()]
+  let commonPrefix = ''
+  if (dirs.length > 1) {
+    const split = dirs.map((d) => d.split('/'))
+    const head = split[0]
+    let same = 0
+    while (same < head.length && split.every((parts) => parts[same] === head[same])) same += 1
+    // 全部目录都相同就没必要提公共前缀，否则分组头会空掉。
+    if (same > 0 && same < head.length) commonPrefix = `${head.slice(0, same).join('/')}/`
+  }
+
+  const listChildren: any[] = []
+  let index = 0
+  // 目录按字典序排：父目录总在子目录之前，读起来像目录树，不受 items 返回顺序影响。
+  const orderedGroups = [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]))
+  for (const [dir, names] of orderedGroups) {
+    const shownDir = commonPrefix && dir.startsWith(commonPrefix) ? dir.slice(commonPrefix.length) : dir
+    listChildren.push(
+      h(
+        'div',
+        { style: 'display:flex;align-items:center;gap:6px;margin:8px 0 2px' },
+        [
+          h(
+            'span',
+            {
+              style: 'font-size:12px;font-weight:600;color:var(--td-text-color-primary,#333);word-break:break-all',
+            },
+            shownDir ? `${shownDir}/` : t('datasource.localFolder.filterImpactRootDir'),
+          ),
+          chip(t('datasource.localFolder.filterImpactGroupCount', { count: names.length })),
+        ],
+      ),
+    )
+    for (const name of names) {
+      index += 1
+      listChildren.push(
+        h(
+          'div',
+          {
+            title: dir ? `${dir}/${name}` : name,
+            style:
+              'display:flex;align-items:baseline;gap:6px;font-size:12px;line-height:1.9;color:var(--td-text-color-secondary,#666)',
+          },
+          [
+            h('span', { style: 'flex:0 0 28px;text-align:right;color:var(--td-text-color-placeholder,#bbb)' }, `${index}.`),
+            h('span', { style: 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap' }, name),
+          ],
+        ),
+      )
+    }
+  }
+
+  return h('div', null, [
+    h(
+      'div',
+      { style: 'font-size:13px;line-height:1.6;color:var(--td-text-color-primary,#333)' },
+      t('datasource.localFolder.filterImpactSummary', { count }),
+    ),
+    commonPrefix
+      ? h(
+          'div',
+          {
+            title: commonPrefix,
+            style:
+              'margin-top:6px;font-size:12px;color:var(--td-text-color-placeholder,#999);overflow:hidden;text-overflow:ellipsis;white-space:nowrap',
+          },
+          t('datasource.localFolder.filterImpactCommonPath', { prefix: commonPrefix }),
+        )
+      : null,
+    h('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;margin:10px 0' }, [
+      chip(t('datasource.localFolder.filterImpactChipIndex')),
+      chip(t('datasource.localFolder.filterImpactChipNoRecall')),
+      chip(t('datasource.localFolder.filterImpactChipNoCleanup')),
+    ]),
+    h(
+      'div',
+      {
+        style:
+          'max-height:300px;overflow-y:auto;border:1px solid var(--td-component-stroke,#e7e7e7);border-radius:6px;padding:6px 10px;background:var(--td-bg-color-container,#fff)',
+      },
+      listChildren,
+    ),
+    h(
+      'div',
+      { style: 'margin-top:10px;font-size:12px;color:var(--td-text-color-placeholder,#999)' },
+      t('datasource.localFolder.filterImpactHint'),
+    ),
+  ])
+}
+
 // --- Final submit ---
 async function handleSubmit() {
   // [local-folder] 二开：从保留类档位切到"立即清理"是不可恢复动作，
@@ -1898,10 +2012,14 @@ async function doSubmit(filterConfirmed = false) {
       const impact = res?.data?.data || res?.data || {}
       const count = Number(impact.excluded || 0)
       if (count > 0) {
-        const files = (impact.items || []).map((item: any) => item.path).filter(Boolean).join('、')
+        const items = Array.isArray(impact.items) ? impact.items : []
         const dialog = DialogPlugin.confirm({
           header: t('datasource.localFolder.filterImpactTitle'),
-          body: t('datasource.localFolder.filterImpactBody', { count, files }),
+          // 结构化正文：目录分组 + 单行省略 + 可滚动；items 缺失时退化为纯计数文案，不阻断保存。
+          body: items.length
+            ? () => renderFilterImpactBody(count, items)
+            : t('datasource.localFolder.filterImpactSummary', { count }),
+          width: 640,
           confirmBtn: { content: t('common.confirm'), theme: 'primary' },
           cancelBtn: t('common.cancel'),
           onConfirm: () => {
