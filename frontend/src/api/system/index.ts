@@ -32,6 +32,9 @@ export interface SystemInfo {
   go_version?: string
   docreader_version?: string
   docreader_commit_id?: string
+  /** Official release this fork is built on, e.g. "v0.9.3+4818e29f8".
+   *  Empty/absent for builds made without the UPSTREAM_BASE injection. */
+  upstream_base?: string
   keyword_index_engine?: string
   vector_store_engine?: string
   graph_database_engine?: string

@@ -21,6 +21,30 @@ var (
 	docreaderStarted bool
 )
 
+// docreaderVersion reports the version of the bundled parser for the About page.
+//
+// docreader/main.py can only read it from DOCREADER_VERSION (GetInfo would say
+// "unknown" otherwise), and upstream keeps the number in docreader/pyproject.toml
+// rather than exporting a file, so read it there and pass it to the child.
+// Falls back to "unknown" instead of inventing a number: an About row we cannot
+// verify is worse than one that says unknown.
+func docreaderVersion(baseDir string) string {
+	data, err := os.ReadFile(filepath.Join(baseDir, "docreader", "pyproject.toml"))
+	if err != nil {
+		return "unknown"
+	}
+	// pyproject.toml's [project] table declares `version = "x.y.z"`; match only
+	// the bare `version` key so `requires-python` style keys do not interfere.
+	for _, line := range strings.Split(string(data), "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok || strings.TrimSpace(key) != "version" {
+			continue
+		}
+		return strings.Trim(strings.TrimSpace(value), `"'`)
+	}
+	return "unknown"
+}
+
 // docreaderAddr resolves the gRPC endpoint the backend talks to.
 func docreaderAddr() string {
 	addr := strings.TrimSpace(os.Getenv("DOCREADER_ADDR"))
@@ -102,7 +126,10 @@ func ensureDocreader(baseDir string) {
 
 	cmd := exec.Command(python, "main.py")
 	cmd.Dir = filepath.Join(baseDir, "docreader")
-	cmd.Env = append(os.Environ(), "PYTHONPATH="+baseDir)
+	cmd.Env = append(os.Environ(),
+		"PYTHONPATH="+baseDir,
+		"DOCREADER_VERSION="+docreaderVersion(baseDir),
+	)
 	if logFile != nil {
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile

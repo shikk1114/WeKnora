@@ -179,7 +179,10 @@ window.open=function(url){
 // wailsThemeSyncJS：与 index.html 首屏一致，在 DomReady 再跑一遍，覆盖 Ctrl+R 后 runtime 就绪时机
 const wailsThemeSyncJS = `(function(){try{var t=localStorage.getItem('WeKnora_theme')||'light';if(t==='system')t=window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';var bg=t==='dark'?'#181818':'#eee';document.documentElement.setAttribute('theme-mode',t);document.documentElement.style.background=bg;document.documentElement.style.minHeight='100%';document.documentElement.style.colorScheme=t==='dark'?'dark':'light';if(document.body){document.body.style.background=bg;document.body.style.minHeight='100%';}var w=window.runtime;if(!w)return;if(t==='dark'){if(w.WindowSetDarkTheme)w.WindowSetDarkTheme();if(w.WindowSetBackgroundColour)w.WindowSetBackgroundColour(24,24,24,255);}else{if(w.WindowSetLightTheme)w.WindowSetLightTheme();if(w.WindowSetBackgroundColour)w.WindowSetBackgroundColour(238,238,238,255);}}catch(e){}})()`
 
-const weknoraGitHubRepoURL = "https://github.com/Tencent/WeKnora"
+// 二开口径（2027-01-01）：About 里的 GitHub 入口指向本 fork 的发布仓，
+// 官方地址留给"上游文档/CLI 用法"类链接（那些指向官方更权威）。
+// 上游不再分叉后改回 https://github.com/Tencent/WeKnora 即可。
+const weknoraGitHubRepoURL = "https://github.com/shikk1114/WeKnora"
 
 // ensureDesktopLiteEdition marks this process as Lite. cmd/desktop is the
 // Lite app; packaged builds also inject this via ldflags. wails dev often
@@ -384,10 +387,16 @@ func main() {
 		if app.ctx == nil {
 			return
 		}
+		aboutMessage := fmt.Sprintf("WeKnora Lite — Desktop Edition\n\nA RAG framework for document understanding and semantic Q&A over complex, heterogeneous content.\n\nVersion %s\n© 2026 Tencent\n\nGitHub:\n%s", desktopAboutVersion(), weknoraGitHubRepoURL)
+		// 上游基线：字体与 API 同源（handler.UpstreamBase），只在构建注入时显示，
+		// 缺失则不占位，避免出现空的 "Upstream:" 行。
+		if upstream := strings.TrimSpace(handler.UpstreamBase); upstream != "" {
+			aboutMessage = fmt.Sprintf("WeKnora Lite — Desktop Edition\n\nA RAG framework for document understanding and semantic Q&A over complex, heterogeneous content.\n\nVersion %s\nUpstream %s\n© 2026 Tencent\n\nGitHub:\n%s", desktopAboutVersion(), upstream, weknoraGitHubRepoURL)
+		}
 		choice, err := wailsruntime.MessageDialog(app.ctx, wailsruntime.MessageDialogOptions{
 			Type:          wailsruntime.InfoDialog,
 			Title:         "WeKnora Lite",
-			Message:       fmt.Sprintf("WeKnora Lite — Desktop Edition\n\nA RAG framework for document understanding and semantic Q&A over complex, heterogeneous content.\n\nVersion %s\n© 2026 Tencent\n\nGitHub:\n%s", desktopAboutVersion(), weknoraGitHubRepoURL),
+			Message:       aboutMessage,
 			Buttons:       []string{"Open GitHub", "OK"},
 			DefaultButton: "OK",
 		})

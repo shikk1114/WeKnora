@@ -81,6 +81,8 @@ export default {
     goVersionDescription: '后端使用的 Go 语言版本',
     docreaderVersionLabel: 'Docreader 版本',
     docreaderVersionDescription: '当前文档解析服务（weknora-docreader）的构建版本号',
+    upstreamBaseLabel: '上游基线',
+    upstreamBaseDescription: '本版本基于的官方 WeKnora 版本与官方提交号（自有版本号另计）',
     startedAtLabel: '服务启动时间',
     startedAtDescription: '当前后端进程最近一次启动的时刻',
     uptimeLabel: '运行时长',

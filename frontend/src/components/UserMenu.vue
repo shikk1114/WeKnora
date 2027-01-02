@@ -517,10 +517,10 @@ const openDocs = () => {
   window.open(docsUrl('home'), '_blank')
 }
 
-// 打开 GitHub
+// 打开 GitHub（二开口径：指向本 fork 的发布仓，用户能看到 Release 与二开说明）
 const openGithub = () => {
   menuVisible.value = false
-  window.open('https://github.com/Tencent/WeKnora', '_blank')
+  window.open('https://github.com/shikk1114/WeKnora', '_blank')
 }
 
 // 注销

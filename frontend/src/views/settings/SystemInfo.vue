@@ -90,6 +90,17 @@
         </div>
       </div>
 
+      <!-- Upstream baseline this fork is built on (empty for non-fork builds) -->
+      <div v-if="systemInfo?.upstream_base" class="setting-row">
+        <div class="setting-info">
+          <label>{{ $t('system.upstreamBaseLabel') }}</label>
+          <p class="desc">{{ $t('system.upstreamBaseDescription') }}</p>
+        </div>
+        <div class="setting-control">
+          <span class="info-value">{{ systemInfo.upstream_base }}</span>
+        </div>
+      </div>
+
       <!-- Version reported by the connected docreader instance -->
       <div class="setting-row">
         <div class="setting-info">
@@ -270,7 +281,7 @@ const troubleshootingDocsURL = docsUrl('troubleshootingMigrations')
 // paste it manually. Body is intentionally minimal — the bug template will fill
 // in the rest. Encode aggressively to survive newlines / quotes.
 const reportIssueURL = computed(() => {
-  const base = 'https://github.com/Tencent/WeKnora/issues/new'
+  const base = 'https://github.com/shikk1114/WeKnora/issues/new'
   const params = new URLSearchParams({
     template: 'bug_report.yml',
     title: '[Bug]: Database migration failed at startup',

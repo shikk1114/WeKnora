@@ -81,6 +81,8 @@ export default {
     goVersionDescription: 'Go language version used by the backend',
     docreaderVersionLabel: 'Docreader Version',
     docreaderVersionDescription: 'Build version of the current document parsing service (weknora-docreader)',
+    upstreamBaseLabel: 'Upstream Base',
+    upstreamBaseDescription: 'Official WeKnora release and commit this build is based on (our own version number is tracked separately)',
     startedAtLabel: 'Service started at',
     startedAtDescription: 'When the current backend process last started',
     uptimeLabel: 'Uptime',

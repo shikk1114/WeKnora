@@ -27,17 +27,22 @@ elif command -v git >/dev/null 2>&1; then
 fi
 
 # 获取构建时间
+# 二开调整（2027-01-01）：改用紧凑 ISO 格式（无空格）。官方原来是
+# "%Y-%m-%d %H:%M:%S UTC"，这种值经 `go build -ldflags` 传递时会被按空格
+# 切分成多余参数，链接阶段直接失败；紧凑格式与 Windows 侧 build-desktop.ps1 一致。
 if [ -n "$GITHUB_ACTIONS" ]; then
-    # GitHub Actions环境，使用标准时间格式
-    BUILD_TIME=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
+    # GitHub Actions环境
+    BUILD_TIME=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 else
     # 本地环境
-    BUILD_TIME=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
+    BUILD_TIME=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 fi
 
 # 获取Go版本
+# 二开调整（2027-01-01）：只取 `goX.Y.Z` 令牌，理由同上（整行含平台且带空格）。
 if command -v go >/dev/null 2>&1; then
-    GO_VERSION=$(go version 2>/dev/null || echo "unknown")
+    GO_VERSION=$(go version 2>/dev/null | awk '{print $3}')
+    [ -z "$GO_VERSION" ] && GO_VERSION="unknown"
 fi
 
 # 根据参数输出不同格式
@@ -71,7 +76,14 @@ EOF
         ;;
     "ldflags")
         # 输出Go ldflags格式
-        echo "-X 'github.com/Tencent/WeKnora/internal/handler.Version=$VERSION' -X 'github.com/Tencent/WeKnora/internal/handler.Edition=$EDITION' -X 'github.com/Tencent/WeKnora/internal/handler.CommitID=$COMMIT_ID' -X 'github.com/Tencent/WeKnora/internal/handler.BuildTime=$BUILD_TIME' -X 'github.com/Tencent/WeKnora/internal/handler.GoVersion=$GO_VERSION'"
+        # 二开追加（2027-01-01）：UPSTREAM_BASE 记录本 fork 站在哪个官方 tag 上，
+        # 与 VERSION（自有版本号，自 1.0.0 起独立编）分开注入，About 页两者并排显示。
+        # 缺少该文件时不注入（老包/纯官方构建仍可用，About 显示为空）。
+        UPSTREAM_EXTRA=""
+        if [ -f "UPSTREAM_BASE" ]; then
+            UPSTREAM_EXTRA=" -X 'github.com/Tencent/WeKnora/internal/handler.UpstreamBase=$(cat UPSTREAM_BASE | tr -d '\n\r')'"
+        fi
+        echo "-X 'github.com/Tencent/WeKnora/internal/handler.Version=$VERSION' -X 'github.com/Tencent/WeKnora/internal/handler.Edition=$EDITION' -X 'github.com/Tencent/WeKnora/internal/handler.CommitID=$COMMIT_ID' -X 'github.com/Tencent/WeKnora/internal/handler.BuildTime=$BUILD_TIME' -X 'github.com/Tencent/WeKnora/internal/handler.GoVersion=$GO_VERSION'$UPSTREAM_EXTRA"
         ;;
     "info")
         # 输出信息格式
