@@ -285,13 +285,19 @@ func (h *SystemHandler) emitAdminAudit(
 
 // GetSystemInfoResponse defines the response structure for system info
 type GetSystemInfoResponse struct {
-	Version             string `json:"version" extensions:"x-agent"`
-	Edition             string `json:"edition" extensions:"x-agent"`
-	CommitID            string `json:"commit_id,omitempty" extensions:"x-agent"`
-	BuildTime           string `json:"build_time,omitempty" extensions:"x-agent"`
-	GoVersion           string `json:"go_version,omitempty" extensions:"x-agent"`
-	DocReaderVersion    string `json:"docreader_version,omitempty" extensions:"x-agent"`
-	DocReaderCommitID   string `json:"docreader_commit_id,omitempty" extensions:"x-agent"`
+	Version           string `json:"version" extensions:"x-agent"`
+	Edition           string `json:"edition" extensions:"x-agent"`
+	CommitID          string `json:"commit_id,omitempty" extensions:"x-agent"`
+	BuildTime         string `json:"build_time,omitempty" extensions:"x-agent"`
+	GoVersion         string `json:"go_version,omitempty" extensions:"x-agent"`
+	DocReaderVersion  string `json:"docreader_version,omitempty" extensions:"x-agent"`
+	DocReaderCommitID string `json:"docreader_commit_id,omitempty" extensions:"x-agent"`
+	// UpstreamBase is the official WeKnora release this fork is built on
+	// (e.g. "v0.9.3+4818e29f8"). Injected at build time from the UPSTREAM_BASE
+	// file so the About page can tell "which official baseline + which local
+	// commits" a package contains; our own version number is deliberately
+	// independent from upstream (see 50-自有版本与官方同步规范).
+	UpstreamBase        string `json:"upstream_base,omitempty" extensions:"x-agent"`
 	KeywordIndexEngine  string `json:"keyword_index_engine,omitempty" extensions:"x-agent"`
 	VectorStoreEngine   string `json:"vector_store_engine,omitempty" extensions:"x-agent"`
 	GraphDatabaseEngine string `json:"graph_database_engine,omitempty" extensions:"x-agent"`
@@ -316,6 +322,9 @@ var (
 	CommitID  = "unknown"
 	BuildTime = "unknown"
 	GoVersion = "unknown"
+	// UpstreamBase records the official release this fork derives from.
+	// Empty means the build script did not inject it (older packages).
+	UpstreamBase = ""
 )
 
 // GetSystemInfo godoc
@@ -388,6 +397,7 @@ func (h *SystemHandler) GetSystemInfo(c *gin.Context) {
 		GoVersion:           GoVersion,
 		DocReaderVersion:    docReaderVersion,
 		DocReaderCommitID:   docReaderCommitID,
+		UpstreamBase:        UpstreamBase,
 		KeywordIndexEngine:  keywordIndexEngine,
 		VectorStoreEngine:   vectorStoreEngine,
 		GraphDatabaseEngine: graphDatabaseEngine,

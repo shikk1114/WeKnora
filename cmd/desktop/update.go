@@ -30,6 +30,25 @@ type githubRelease struct {
 	Assets  []githubAsset `json:"assets"`
 }
 
+// defaultUpdateRepo 是本 fork 的发布仓库（二开口径 2027-01-01）。
+//
+// 官方 update.go 写死 Tencent/WeKnora —— 对我们有两个问题：
+//  1. 官方发版后，我们这台会被判定"有新版本"，默认开启的「自动下载更新」会静默下载
+//     并安装**官方**安装包，把直连上传、密钥目录、FG-1 等二开能力一起覆盖掉；
+//  2. 我们的版本号将来会脱离官方（见 `50-自有版本与官方同步规范`），与官方 latest
+//     做 semver 比较本身就没有意义。
+//
+// 因此更新源默认指向本仓库，可用环境变量 WEKNORA_UPDATE_REPO 覆盖（便于测试）。
+// 上游若把更新源做成可配置，本函数与 docs 里的说明可整块删除（退出判据）。
+const defaultUpdateRepo = "shikk1114/WeKnora"
+
+func updateRepo() string {
+	if v := strings.TrimSpace(os.Getenv("WEKNORA_UPDATE_REPO")); v != "" {
+		return v
+	}
+	return defaultUpdateRepo
+}
+
 func checkUpdate(ctx context.Context, currentVersion string, showUpToDate bool, autoDownload bool) {
 	go func() {
 		if currentVersion == "unknown" || currentVersion == "" {
@@ -50,7 +69,8 @@ func checkUpdate(ctx context.Context, currentVersion string, showUpToDate bool, 
 		}
 
 		client := &http.Client{Timeout: 10 * time.Second}
-		req, err := http.NewRequest("GET", "https://api.github.com/repos/Tencent/WeKnora/releases/latest", nil)
+		releaseURL := "https://api.github.com/repos/" + updateRepo() + "/releases/latest"
+		req, err := http.NewRequest("GET", releaseURL, nil)
 		if err != nil {
 			logger.Warnf(context.Background(), "Check update failed: %v", err)
 			return

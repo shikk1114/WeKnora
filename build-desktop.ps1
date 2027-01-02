@@ -25,7 +25,11 @@ $MingwCandidates = @(
 )
 $MingwBin = $MingwCandidates | Where-Object { Test-Path (Join-Path $_ 'gcc.exe') } | Select-Object -First 1
 $NsisBin  = 'D:\Program Files (x86)\NSIS'
-$LogFile  = Join-Path $Root 'build-desktop.log'
+# 构建日志不再落仓库根（README 工作区规范：根目录不放日志），
+# 统一进 _verify\_archive\logs-<yyyyMMdd>\，与批次日志同处。
+$LogDir  = Join-Path $Root ("_verify\_archive\logs-" + (Get-Date).ToString('yyyyMMdd'))
+if (-not (Test-Path -LiteralPath $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
+$LogFile = Join-Path $LogDir 'build-desktop.log'
 
 if (-not $MingwBin) { throw "未找到 GCC，已检查：$($MingwCandidates -join ' | ')" }
 if (-not $NoInstaller -and -not (Test-Path "$NsisBin\makensis.exe")) { throw "未找到 makensis：$NsisBin" }
@@ -152,6 +156,25 @@ $VersionFile = Join-Path $Root 'VERSION'
 $AppVersion = if (Test-Path $VersionFile) { (Get-Content -LiteralPath $VersionFile -Raw).Trim() } else { '' }
 $AppCommit = ''
 try { $AppCommit = (& git -C $Root rev-parse --short HEAD 2>$null | Select-Object -First 1).Trim() } catch { $AppCommit = '' }
+
+# 构建身份牌（B11 小修）：BuildTime / GoVersion 与官方 scripts/get_version.sh 同口径。
+# 之前只有 Version/CommitID 被注入，About 页三处显示 unknown，包比对只能靠 exe 哈希猜。
+# 注意：-X 注入的值不能含空格——`go build -ldflags` 会按空格切分，
+# 值里带空格会被切成多余参数并让链接失败。所以构建时间用紧凑 ISO（T/Z），
+# Go 版本只取 `goX.Y.Z` 令牌；macOS 侧 scripts/get_version.sh 同步改成同格式。
+$AppBuildTime = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+$AppGoVersion = 'unknown'
+try {
+    $goLine = (& go version 2>$null | Select-Object -First 1)
+    if ($goLine -match 'go\d+(\.\d+)+') { $AppGoVersion = $Matches[0] }
+} catch { $AppGoVersion = 'unknown' }
+
+# 上游基线：UPSTREAM_BASE 记录"当前 dev/local 站在哪个官方 tag 上"，
+# 与本项目自有版本号（VERSION）分开编，About 页两者并排显示。
+# 格式固定为 vX.Y.Z+<官方短提交号>（不含空格，-X 注入才不会被拆开）。
+$UpstreamFile = Join-Path $Root 'UPSTREAM_BASE'
+$AppUpstreamBase = if (Test-Path $UpstreamFile) { (Get-Content -LiteralPath $UpstreamFile -Raw).Trim() } else { '' }
+
 $LdFlags = '-extldflags=-static'
 if ($AppVersion) {
     $LdFlags += " -X github.com/Tencent/WeKnora/internal/handler.Version=$AppVersion"
@@ -159,7 +182,20 @@ if ($AppVersion) {
 if ($AppCommit) {
     $LdFlags += " -X github.com/Tencent/WeKnora/internal/handler.CommitID=$AppCommit"
 }
-Write-Host ("    version: {0} / commit: {1}" -f ($(if ($AppVersion) { $AppVersion } else { '(未注入)' })), ($(if ($AppCommit) { $AppCommit } else { '(未注入)' })))
+if ($AppBuildTime) {
+    $LdFlags += " -X github.com/Tencent/WeKnora/internal/handler.BuildTime=$AppBuildTime"
+}
+if ($AppGoVersion) {
+    $LdFlags += " -X github.com/Tencent/WeKnora/internal/handler.GoVersion=$AppGoVersion"
+}
+if ($AppUpstreamBase) {
+    $LdFlags += " -X github.com/Tencent/WeKnora/internal/handler.UpstreamBase=$AppUpstreamBase"
+}
+Write-Host ("    version: {0} / commit: {1} / built: {2} / go: {3} / upstream: {4}" -f `
+    ($(if ($AppVersion) { $AppVersion } else { '(未注入)' })), `
+    ($(if ($AppCommit) { $AppCommit } else { '(未注入)' })), `
+    $AppBuildTime, $AppGoVersion, `
+    ($(if ($AppUpstreamBase) { $AppUpstreamBase } else { '(缺少 UPSTREAM_BASE)' })))
 
 $WailsArgs = @('build', '-s', '-m', '-nosyncgomod', '-tags', 'desktop sqlite_fts5 noduckdb', '-platform', 'windows/amd64',
                '-ldflags', $LdFlags)
@@ -173,7 +209,25 @@ try {
     Pop-Location
 }
 
-Write-Host '[4/4] 产物：'
-Get-ChildItem "$Root\cmd\desktop\build\bin" -File |
-    Select-Object Name, @{n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } }, LastWriteTime |
-    Format-Table -AutoSize
+Write-Host '[4/4] 产物（归档 + 哈希）...'
+# 归档规则（2027-01-02 收口，避免"产物多份来源"）：
+#   1. 安装包只留在 cmd\desktop\build\bin，不在别处留副本（README.md 工作区规范）；
+#   2. 文件名由脚本生成 `WeKnora Lite-amd64-installer-<yyyyMMdd><a|b|c>.exe`，
+#      当天已有同字母则顺延，禁止手工改名造成两套命名；
+#   3. 哈希随构建打印，验收单只抄这里，不再靠事后手工算。
+$BinDir = Join-Path $Root 'cmd\desktop\build\bin'
+$DateTag = (Get-Date).ToString('yyyyMMdd')
+$RawInstaller = Join-Path $BinDir 'WeKnora Lite-amd64-installer.exe'
+if (Test-Path -LiteralPath $RawInstaller) {
+    $letter = 'a'
+    while (Test-Path -LiteralPath (Join-Path $BinDir ("WeKnora Lite-amd64-installer-{0}{1}.exe" -f $DateTag, $letter))) {
+        $letter = [char]([int][char]$letter + 1)
+    }
+    $ArchiveName = "WeKnora Lite-amd64-installer-$DateTag$letter.exe"
+    Move-Item -LiteralPath $RawInstaller -Destination (Join-Path $BinDir $ArchiveName)
+    Write-Host ("    归档包: {0}" -f $ArchiveName)
+}
+Get-ChildItem -LiteralPath $BinDir -File -Filter '*.exe' | ForEach-Object {
+    $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+    Write-Host ("    {0}  {1:N0} B / {2} MB  SHA256 {3}" -f $_.Name, $_.Length, [math]::Round($_.Length / 1MB, 1), $h)
+}

@@ -81,6 +81,8 @@ export default {
     goVersionDescription: 'バックエンドが使用しているGo言語のバージョン',
     docreaderVersionLabel: 'Docreaderバージョン',
     docreaderVersionDescription: '現在の文書解析サービス（weknora-docreader）のビルドバージョン',
+    upstreamBaseLabel: '上流ベース',
+    upstreamBaseDescription: 'このビルドが基にしている公式 WeKnora のバージョンとコミット（独自バージョン番号は別管理）',
     startedAtLabel: 'サービス起動日時',
     startedAtDescription: '現在のバックエンドプロセスが最後に起動した日時',
     uptimeLabel: '稼働時間',
